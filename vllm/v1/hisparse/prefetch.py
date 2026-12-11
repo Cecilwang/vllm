@@ -43,8 +43,20 @@ prefill, mixed, padded (non-uniform) and piecewise-graph batches.
 
 Enable
 ------
-`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all][:diag][:nomark]` (e.g. `A4:2.0`,
-`A1:1.25`) or `off:diag`. The model logs the mode and the layers once.
+`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all][:diag][:nomark][:wait]` (e.g.
+`A4:2.0`, `A1:1.25`, `S4:2.0`) or `off:diag`. The model logs the mode and the
+layers once.
+
+- `S<d>` (DeepSeek-V3.2 family only) predicts from
+  `input_layernorm_l(A_{l-d} / w_{l-d})`: layer l's norm of the residual
+  that enters layer l - d, instead of layer l - d's attention input.
+- In models whose sparse layers share a selector's top-k (GLM-5.3: one
+  selector and its followers form one HiSparse index group), each selector
+  is a target and its prefetch fills the hot buffers of the whole group with
+  one resolve, like the exact path's staged group swap.
+- `:wait` starts a prefetch only after the source layer's own exact copies
+  (in GLM-5.3 the staged copies of the source's followers); the default
+  starts it right after the predictor.
 
 - `A0:<multiple>` is a validation mode: each target predicts from its own
   attention input, just before its own sublayer. At `A0:1.0:all` the
@@ -52,10 +64,11 @@ Enable
   so the exact resolve should copy almost nothing.
 - `:all` predicts every decode row of a request (all speculative rows), not
   only the first. It needs `rows x (K' + tail) <= device_buffer_size`.
-- `:diag` adds per-layer counters (`PREFETCH_DIAG_FIELDS`) for every sparse
-  layer and the MTP layer, computed on the compute stream after each layer's
-  attention (see `accumulate_layer_diagnostics`). They cost compute time:
-  time TPOT without `:diag`.
+- `:diag` adds per-layer counters (`PREFETCH_DIAG_FIELDS`) for every layer
+  with a HiSparse cache and the MTP layer, computed on the compute stream
+  after each selector's attention (see `layer_diagnostics`); a selector's
+  followers get its counts. They cost compute time: time TPOT without
+  `:diag`.
 - `off:diag` runs the counters only: no predictor, prefetch or marker kernel
   apart from the counters' own.
 - Marker kernels (`hisparse_prefetch_marker_kernel`, off with `:nomark`)
@@ -74,15 +87,16 @@ per-layer counters to `<dir>/hisparse_layer_stats.jsonl` every
 
 Limits
 ------
-- GLM-5.3 (kpool indexer, `Glm5NextModel`) on CUDA only, without DCP.
+- GLM-5.3-Flash (kpool indexer, `Glm5NextModel`) and the DeepSeek-V3.2 family
+  (GLM-5.3, `DeepseekV32Model`) on CUDA only, without DCP.
 - A request's predicted positions (rows x (`K'` + tail)) must fit
   `device_buffer_size`, because the resolver bounds a request's positions and
   its union by the hot-buffer size. Raise `hisparse_config.device_buffer_size`
   for large multiples or `:all`. Predicted rows share the LRU with the exact
   rows, so a large `K'` can evict rows that the real resolve would hit and
   then must copy again.
-- Only targets with no sparse-attention layer strictly between the source
-  and the target (`d <= 4` for GLM-5.3-Flash).
+- Only targets with no selector (indexer layer) strictly between the source
+  and the target (`d <= 4` for GLM-5.3-Flash and GLM-5.3).
 - The predictor runs on the compute stream and adds its kernels to the decode
   step. It reads the K cache before layer `l` writes this step's new pool.
 """
@@ -94,7 +108,7 @@ import math
 import os
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import regex as re
 import torch
@@ -108,21 +122,19 @@ from vllm.v1.hisparse.runtime import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.hisparse.runtime import (
-        HiSparseCacheHandle,
-        HiSparseIndexGroup,
-        HiSparseRuntime,
-    )
+    from torch import nn
+
+    from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
 
 logger = init_logger(__name__)
 
-_DISTANCE_PATTERN = re.compile(r"^[Aa](\d+)$")
+_DISTANCE_PATTERN = re.compile(r"^([AaSs])(\d+)$")
 _MULTIPLE_PATTERN = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)$")
-_FLAGS = frozenset({"all", "diag", "nomark"})
+_FLAGS = frozenset({"all", "diag", "nomark", "wait"})
 
-# Per-layer counters in HiSparseIndexGroup.prefetch_diag, in order. Rows are
+# Per-layer counters in HiSparseRuntime.prefetch_diag, in order. Rows are
 # host-backed KV rows (device pages excluded), counted once per request and
-# layer forward; see accumulate_layer_diagnostics.
+# layer forward; see layer_diagnostics.
 PREFETCH_DIAG_FIELDS = (
     "forwards",
     "exact_rows",
@@ -153,6 +165,16 @@ class HiSparsePrefetchSpec:
     all_rows: bool = False
     diagnostics: bool = False
     markers: bool = True
+    # S<d>: renormalize the source's attention input with the target's norm.
+    renorm: bool = False
+    # Start the prefetch after the source layer's own exact copies.
+    wait_source: bool = False
+
+    @property
+    def name(self) -> str:
+        if self.distance is None:
+            return "off"
+        return f"{'S' if self.renorm else 'A'}{self.distance}"
 
     @property
     def predict(self) -> bool:
@@ -163,7 +185,8 @@ class HiSparsePrefetchSpec:
 
 
 def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | None:
-    """Parse `A<d>:<multiple>[:all][:diag][:nomark]` or `off[:diag]`.
+    """Parse `A<d>|S<d>:<multiple>[:all][:diag][:nomark][:wait]` or
+    `off[:diag]`.
 
     None, an empty value and a plain `off` disable everything.
     """
@@ -185,18 +208,47 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
     if distance is None or multiple is None or not flags <= _FLAGS:
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: expected "
-            "'A<d>:<multiple>[:all][:diag][:nomark]' or 'off:diag', e.g. "
-            "'A4:2.0' or 'A0:1.0:all:diag'."
+            "'A<d>|S<d>:<multiple>[:all][:diag][:nomark][:wait]' or 'off:diag', "
+            "e.g. 'A4:2.0' or 'A0:1.0:all:diag'."
         )
     if float(multiple.group(1)) <= 0:
         raise ValueError(f"VLLM_HISPARSE_PREFETCH={value!r}: need multiple > 0.")
+    renorm = distance.group(1) in "Ss"
+    if renorm and int(distance.group(2)) == 0:
+        raise ValueError(f"VLLM_HISPARSE_PREFETCH={value!r}: S needs d >= 1.")
     return HiSparsePrefetchSpec(
-        int(distance.group(1)),
+        int(distance.group(2)),
         float(multiple.group(1)),
         all_rows="all" in flags,
         diagnostics="diag" in flags,
         markers="nomark" not in flags,
+        renorm=renorm,
+        wait_source="wait" in flags,
     )
+
+
+# The engine's prefetch (one model per worker process), and layers that a
+# second model (the MTP drafter) registered before it was built.
+_ACTIVE_PREFETCH: Any = None
+_PENDING_COUNTED: list[nn.Module] = []
+
+
+def set_active_hisparse_prefetch(prefetch: Any) -> None:
+    """Make `prefetch` (with `add_counted_layer(layer)`) take the layers that
+    `register_hisparse_counted_layer` got."""
+    global _ACTIVE_PREFETCH
+    _ACTIVE_PREFETCH = prefetch
+    while _PENDING_COUNTED:
+        prefetch.add_counted_layer(_PENDING_COUNTED.pop())
+
+
+def register_hisparse_counted_layer(layer: nn.Module) -> None:
+    """Add a layer outside the target model (the MTP layer) to the per-layer
+    counters of `VLLM_HISPARSE_PREFETCH=...:diag`."""
+    if _ACTIVE_PREFETCH is not None:
+        _ACTIVE_PREFETCH.add_counted_layer(layer)
+    else:
+        _PENDING_COUNTED.append(layer)
 
 
 @triton.jit
@@ -395,7 +447,7 @@ class PredictedRows:
     scratch: HiSparsePrefetchScratch  # holds the prefetch's swap plan
 
 
-def accumulate_layer_diagnostics(
+def layer_diagnostics(
     runtime: HiSparseRuntime,
     device_handle: HiSparseCacheHandle,
     *,
@@ -403,12 +455,15 @@ def accumulate_layer_diagnostics(
     request_rows: torch.Tensor,
     block_size: int,
     predicted: PredictedRows | None,
-) -> None:
-    """Add one layer forward to `runtime.index_group.prefetch_diag`.
+) -> torch.Tensor:
+    """One layer forward's counters ([len(PREFETCH_DIAG_FIELDS)] int64), to
+    add to `HiSparseRuntime.prefetch_diag` of the layer (and of the selector's
+    followers, which use the same top-k and swap plans).
 
     Run on the compute stream after the layer's attention, when its exact
-    top-k (`exact_logical`, one row per decode token), its resolve's swap
-    plan and the prefetch's swap plan are final. `request_rows` maps each
+    top-k (`exact_logical`, one row per decode token), its group's resolve
+    swap plan and the prefetch's swap plan are final. `runtime` is the group
+    leader (the selector). `request_rows` maps each
     decode row to its batch row (-1 for padding). Rows are host-backed KV
     rows, counted once per request (distinct across its decode rows), as
     `PREFETCH_DIAG_FIELDS`:
@@ -429,8 +484,6 @@ def accumulate_layer_diagnostics(
     GPU only, static shapes, no host sync.
     """
     group = runtime.index_group
-    diag = group.prefetch_diag
-    assert diag is not None
     context = _KeyContext(runtime, device_handle, block_size)
     request_rows = request_rows.long()
     num_rows = exact_logical.shape[0]
@@ -446,9 +499,9 @@ def accumulate_layer_diagnostics(
         shared.swap_counts[:num_rows],
         request_rows,
     )
-    zero = diag.new_zeros(())
+    zero = exact.new_zeros(())
     values = [
-        diag.new_ones(()),
+        exact.new_ones(()),
         (exact_distinct >= 0).sum(),
         zero,
         (exact_first >= 0).sum(),
@@ -481,7 +534,7 @@ def accumulate_layer_diagnostics(
         values[6] = _count_in(ordered, corrective)
         values[7] = (_first_of_run(ordered) >= 0).sum()
         values[8] = (copied >= 0).sum()
-    diag.add_(torch.stack(values))
+    return torch.stack(values)
 
 
 class HiSparseLayerStatsWriter:
@@ -496,7 +549,7 @@ class HiSparseLayerStatsWriter:
 
     def __init__(
         self,
-        layers: list[tuple[str, str, HiSparseIndexGroup]],
+        layers: list[tuple[str, str, HiSparseRuntime]],
         out_dir: str,
         every: int,
         prefetch: str | None,
@@ -543,15 +596,15 @@ class HiSparseLayerStatsWriter:
             logger.warning("HiSparse per-layer counters not written: %s", error)
 
     def _snapshot(self, blocking: bool) -> None:
-        for index, (_, _, group) in enumerate(self.layers):
-            assert group.prefetch_diag is not None
-            self.host[index].copy_(group.prefetch_diag, non_blocking=not blocking)
+        for index, (_, _, runtime) in enumerate(self.layers):
+            assert runtime.prefetch_diag is not None
+            self.host[index].copy_(runtime.prefetch_diag, non_blocking=not blocking)
         if not blocking:
             self.event.record()
 
     def _write(self, step: int, final: bool) -> None:
         layers = {}
-        for (layer_id, name, group), values in zip(
+        for (layer_id, name, runtime), values in zip(
             self.layers, self.host.tolist(), strict=True
         ):
             counters = dict(zip(PREFETCH_DIAG_FIELDS, values, strict=True))
@@ -561,7 +614,7 @@ class HiSparseLayerStatsWriter:
             counters["prefetch_resident_rows"] = (
                 counters["predicted_rows"] - counters["prefetch_copied_rows"]
             )
-            counters["row_bytes"] = group.stats_row_bytes
+            counters["row_bytes"] = runtime.row_bytes
             counters["name"] = name
             layers[layer_id] = counters
         line = {

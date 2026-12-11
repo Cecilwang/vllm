@@ -30,11 +30,12 @@ from vllm.v1.hisparse.prefetch import (
     HiSparsePrefetchScratch,
     HiSparsePrefetchSpec,
     PredictedRows,
-    accumulate_layer_diagnostics,
     check_hisparse_prefetch_width,
     first_rows_of_requests,
     launch_marker,
+    layer_diagnostics,
     parse_hisparse_prefetch_spec,
+    set_active_hisparse_prefetch,
 )
 from vllm.v1.hisparse.runtime import is_hisparse_group_prefetch_batch
 
@@ -49,20 +50,6 @@ if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
 logger = init_logger(__name__)
-
-# The engine's prefetch (one model per worker process), and MTP layers that the
-# drafter built before it.
-_ACTIVE: Glm5NextHiSparsePrefetch | None = None
-_PENDING_COUNTED: list[nn.Module] = []
-
-
-def register_hisparse_counted_layer(layer: nn.Module) -> None:
-    """Add a layer outside `Glm5NextModel` (the MTP layer) to the per-layer
-    counters of `VLLM_HISPARSE_PREFETCH=...:diag`."""
-    if _ACTIVE is not None:
-        _ACTIVE.add_counted_layer(layer)
-    else:
-        _PENDING_COUNTED.append(layer)
 
 
 @dataclass(slots=True)
@@ -195,13 +182,14 @@ class Glm5NextHiSparsePrefetch:
         end_layer: int,
         model_top_k: int,
     ) -> Glm5NextHiSparsePrefetch | None:
-        global _ACTIVE
         spec = parse_hisparse_prefetch_spec(envs.VLLM_HISPARSE_PREFETCH)
         if spec is None:
             return None
         parallel_config = vllm_config.parallel_config
         reason = None
-        if vllm_config.attention_config.hisparse_config is None:
+        if spec.renorm:
+            reason = "S<d> is only for the DeepSeek-V3.2 family"
+        elif vllm_config.attention_config.hisparse_config is None:
             reason = "HiSparse is off"
         elif not current_platform.is_cuda():
             reason = "it needs CUDA"
@@ -289,9 +277,7 @@ class Glm5NextHiSparsePrefetch:
         prefetch = cls(
             vllm_config, spec, targets, counted, num_pools, model_top_k, device
         )
-        _ACTIVE = prefetch
-        while _PENDING_COUNTED:
-            prefetch.add_counted_layer(_PENDING_COUNTED.pop())
+        set_active_hisparse_prefetch(prefetch)
         return prefetch
 
     def add_counted_layer(self, layer: nn.Module) -> None:
@@ -310,7 +296,7 @@ class Glm5NextHiSparsePrefetch:
 
     def _add_counted(self, counted: _Counted) -> None:
         self.counted[counted.layer_idx] = counted
-        counted.cache.runtime.index_group.enable_layer_diagnostics()
+        counted.cache.runtime.enable_layer_diagnostics()
 
     def begin_forward(self) -> None:
         self._pending = None
@@ -539,7 +525,7 @@ class Glm5NextHiSparsePrefetch:
         exact = counted.indexer.topk_indices_buffer
         assert exact is not None
         self._mark(counted.layer_idx, MARK_DIAG_START)
-        accumulate_layer_diagnostics(
+        values = layer_diagnostics(
             cache.runtime,
             cache,
             exact_logical=exact[:num_rows],
@@ -547,4 +533,6 @@ class Glm5NextHiSparsePrefetch:
             block_size=mla_metadata.block_size,
             predicted=predicted,
         )
+        assert cache.runtime.prefetch_diag is not None
+        cache.runtime.prefetch_diag.add_(values)
         self._mark(counted.layer_idx, MARK_DIAG_END)

@@ -375,7 +375,15 @@ class HiSparseConnectorWorker:
         self._metrics_event = torch.Event()
         self._metrics_pending = False
         self._diag_reported: dict[int, list[int]] = {}
-        self._layer_stats = self._create_layer_stats_writer()
+        # Every layer's runtime with per-layer counters (followers included).
+        self._diag_runtimes = tuple(
+            cache.runtime
+            for cache in cache_handles
+            if cache.runtime.prefetch_diag is not None
+        )
+        self._layer_stats = self._create_layer_stats_writer(
+            cache_layer_names, cache_handles
+        )
         self._init_dma()
         if self.is_host_writer:
             for layer_index, handle in enumerate(cache_handles):
@@ -592,21 +600,22 @@ class HiSparseConnectorWorker:
                         stats.record_prefetch_snapshot(
                             copied, resident, copied * group.stats_row_bytes
                         )
-                if group.prefetch_diag_host is not None:
-                    # The counters are cumulative; the stats line takes deltas.
-                    values = group.prefetch_diag_host.tolist()
-                    reported = self._diag_reported.get(id(group), [0] * len(values))
-                    self._diag_reported[id(group)] = values
-                    delta = [now - before for now, before in zip(values, reported)]
-                    if any(delta):
-                        stats.record_prefetch_diagnostics(
-                            {
-                                f"prefetch_diag_{name}": value
-                                for name, value in zip(
-                                    PREFETCH_DIAG_FIELDS, delta, strict=True
-                                )
-                            }
-                        )
+            for runtime in self._diag_runtimes:
+                # The counters are cumulative; the stats line takes deltas.
+                assert runtime.prefetch_diag_host is not None
+                values = runtime.prefetch_diag_host.tolist()
+                reported = self._diag_reported.get(id(runtime), [0] * len(values))
+                self._diag_reported[id(runtime)] = values
+                delta = [now - before for now, before in zip(values, reported)]
+                if any(delta):
+                    stats.record_prefetch_diagnostics(
+                        {
+                            f"prefetch_diag_{name}": value
+                            for name, value in zip(
+                                PREFETCH_DIAG_FIELDS, delta, strict=True
+                            )
+                        }
+                    )
             self._metrics_pending = False
             if stats.is_empty():
                 stats = None
@@ -631,12 +640,13 @@ class HiSparseConnectorWorker:
                         group.prefetch_stats, non_blocking=True
                     )
                     group.prefetch_stats.zero_()
-                if group.prefetch_diag is not None:
-                    assert group.prefetch_diag_host is not None
-                    group.prefetch_diag_host.copy_(
-                        group.prefetch_diag, non_blocking=True
-                    )
                 group.copy_stream.wait_stream(compute_stream)
+            for runtime in self._diag_runtimes:
+                assert runtime.prefetch_diag is not None
+                assert runtime.prefetch_diag_host is not None
+                runtime.prefetch_diag_host.copy_(
+                    runtime.prefetch_diag, non_blocking=True
+                )
             self._metrics_event.record()
             self._metrics_pending = True
         return stats
@@ -1042,20 +1052,23 @@ class HiSparseConnectorWorker:
             completed.extend(transfer_ids)
         return enqueued, completed
 
-    def _create_layer_stats_writer(self) -> HiSparseLayerStatsWriter | None:
+    def _create_layer_stats_writer(
+        self,
+        cache_layer_names: Sequence[str],
+        cache_handles: Sequence[HiSparseCacheHandle],
+    ) -> HiSparseLayerStatsWriter | None:
         """Per-layer counter file, on TP rank 0 when VLLM_HISPARSE_DIAG_OUT is
         set and the prefetch counters (`:diag`) are on."""
         out_dir = envs.VLLM_HISPARSE_DIAG_OUT
         if not out_dir or get_tp_group().rank_in_group != 0:
             return None
         layers = []
-        for layer_name, cache in self._group_leaders:
-            group = cache.runtime.index_group
-            if group.prefetch_diag is None:
+        for layer_name, cache in zip(cache_layer_names, cache_handles, strict=True):
+            if cache.runtime.prefetch_diag is None:
                 continue
             match = _LAYER_ID_PATTERN.search(layer_name)
             layer_id = match.group(1) if match is not None else layer_name
-            layers.append((layer_id, layer_name, group))
+            layers.append((layer_id, layer_name, cache.runtime))
         if not layers:
             logger.warning(
                 "VLLM_HISPARSE_DIAG_OUT is set, but no layer has counters; "

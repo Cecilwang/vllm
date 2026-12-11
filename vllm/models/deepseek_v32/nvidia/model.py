@@ -48,6 +48,7 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.models.deepseek_v32 import janus_probe
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+from vllm.models.deepseek_v32.hisparse_prefetch import DeepseekV32HiSparsePrefetch
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
@@ -79,6 +80,8 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         self.layer_idx = layer_idx
         self.use_mha = False
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        # Set when VLLM_HISPARSE_PREFETCH is on.
+        self.hisparse_prefetch: DeepseekV32HiSparsePrefetch | None = None
 
         self.self_attn = DeepseekV32Attention(
             vllm_config=vllm_config,
@@ -148,7 +151,12 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 hidden_states, residual, self.input_layernorm
             )
         # self_attn's o_proj runs reduce_results=False; reduce before RMSNorm.
+        prefetch = self.hisparse_prefetch
+        if prefetch is not None:
+            prefetch.before_sublayer(self.layer_idx, hidden_states, positions)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        if prefetch is not None:
+            prefetch.after_sublayer(self.layer_idx)
         if use_sequence_parallel:
             hidden_states = sp_reduce_scatter(hidden_states)
             hidden_states, residual = self.post_attention_layernorm(
@@ -259,6 +267,13 @@ class DeepseekV32Model(torch.nn.Module):
 
         self.aux_hidden_state_layers = tuple[int, ...]()
         self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+        self.hisparse_prefetch = DeepseekV32HiSparsePrefetch.create(
+            vllm_config, self.layers, self.start_layer, self.end_layer
+        )
+        if self.hisparse_prefetch is not None:
+            for layer in islice(self.layers, self.start_layer, self.end_layer):
+                if isinstance(layer, DeepseekV32DecoderLayer):
+                    layer.hisparse_prefetch = self.hisparse_prefetch
         if janus_probe.ENABLED:
             janus_probe.attach(self, vllm_config)
 
@@ -323,6 +338,9 @@ class DeepseekV32Model(torch.nn.Module):
                     attn_in = sp_shard(attn_in)
 
         aux_hidden_states = []
+        prefetch = self.hisparse_prefetch
+        if prefetch is not None:
+            prefetch.begin_forward()
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
@@ -333,6 +351,8 @@ class DeepseekV32Model(torch.nn.Module):
                 )
             hidden_states, residual = layer(positions, hidden_states, residual, attn_in)
             attn_in = None
+        if prefetch is not None:
+            prefetch.finish_forward()
 
         if not get_pp_group().is_last_rank:
             if self.use_sequence_parallel:

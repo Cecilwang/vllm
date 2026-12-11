@@ -34,8 +34,8 @@ from vllm.models.glm5next.nvidia.specialized_decode.runtime import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.hisparse.prefetch import register_hisparse_counted_layer
 
-from .hisparse_prefetch import register_hisparse_counted_layer
 from .model import (
     Glm5NextDecoderLayer,
     Glm5NextMLAAttention,
