@@ -575,6 +575,12 @@ class HiSparseConnectorWorker:
                 hits, misses = group.swap_stats_host.tolist()
                 if hits or misses:
                     stats.record_snapshot(hits, misses, misses * group.stats_row_bytes)
+                if group.prefetch_stats_host is not None:
+                    resident, copied = group.prefetch_stats_host.tolist()
+                    if resident or copied:
+                        stats.record_prefetch_snapshot(
+                            copied, resident, copied * group.stats_row_bytes
+                        )
             self._metrics_pending = False
             if stats.is_empty():
                 stats = None
@@ -591,6 +597,12 @@ class HiSparseConnectorWorker:
                 compute_stream.wait_stream(group.copy_stream)
                 group.swap_stats_host.copy_(group.swap_stats, non_blocking=True)
                 group.swap_stats.zero_()
+                if group.prefetch_stats is not None:
+                    assert group.prefetch_stats_host is not None
+                    group.prefetch_stats_host.copy_(
+                        group.prefetch_stats, non_blocking=True
+                    )
+                    group.prefetch_stats.zero_()
                 group.copy_stream.wait_stream(compute_stream)
             self._metrics_event.record()
             self._metrics_pending = True

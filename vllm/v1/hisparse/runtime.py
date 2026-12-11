@@ -34,6 +34,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse.prefetch import HiSparsePrefetchScratch
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -654,6 +655,18 @@ class HiSparseIndexGroup:
             2, dtype=stats_dtype, device="cpu", pin_memory=True
         )
         self.stats_row_bytes = 0
+        # Predictive prefetch counters (hits, misses), only when it is enabled.
+        self.prefetch_stats: torch.Tensor | None = None
+        self.prefetch_stats_host: torch.Tensor | None = None
+
+    def enable_prefetch_stats(self) -> None:
+        if self.prefetch_stats is not None:
+            return
+        stats_dtype = self.swap_stats.dtype
+        self.prefetch_stats = torch.zeros_like(self.swap_stats)
+        self.prefetch_stats_host = torch.empty(
+            2, dtype=stats_dtype, device="cpu", pin_memory=True
+        )
 
 
 class HiSparseRuntime:
@@ -850,6 +863,8 @@ class HiSparseRuntime:
         group.device_global_indices.fill_(-1)
         group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
         group.swap_stats.zero_()
+        if group.prefetch_stats is not None:
+            group.prefetch_stats.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
     def invalidate_sorted_slots(
@@ -1074,6 +1089,75 @@ class HiSparseRuntime:
                 group.shared_topk.valid_topk_counts[shared_rows],
             )
         return physical_topk_indices
+
+    def prefetch_predicted_rows(
+        self,
+        *,
+        device_handle: HiSparseCacheHandle,
+        predicted_indices: torch.Tensor,
+        request_ids: torch.Tensor,
+        block_table: torch.Tensor,
+        block_size: int,
+        scratch: HiSparsePrefetchScratch,
+        ready_event: torch.Event,
+    ) -> None:
+        """Make predicted rows resident before this layer resolves its top-k.
+
+        `predicted_indices` holds one row of request-relative positions per
+        request; `request_ids[i]` is row i's batch row. The resolver runs like
+        a follower's swap on this group's copy stream, after `ready_event`,
+        but writes its plan into `scratch`: the layer's own resolve later on
+        the same stream finds these rows as hits and copies only the rest.
+        Rows only change residency, never the attention inputs.
+        """
+        assert self.is_group_leader and not self.index_group.followers
+        num_rows, width = predicted_indices.shape
+        hot = self.hot
+        assert hot.block_size == block_size
+        request_state_indices = self.request_state_indices
+        assert request_state_indices is not None
+        group = self.index_group
+        hot_rows = scratch.hot_rows[:num_rows]
+        swap_host_physical_rows = scratch.swap_host_physical_rows[:num_rows]
+        swap_device_physical_rows = scratch.swap_device_physical_rows[:num_rows]
+        swap_counts = scratch.swap_counts[:num_rows]
+        assert hot_rows.shape[1] == width and width <= self.hot_buffer_stride
+        group.copy_stream.wait_event(ready_event)
+        with group.copy_stream:
+            # One row per request: the union is at most `width` rows, so it
+            # never exceeds the bound passed here and never traps.
+            self.cache_ops.hisparse_resolve_residency(
+                self.host_cache,
+                hot.cache,
+                self.hot_block_table,
+                predicted_indices,
+                hot_rows,
+                group.device_global_indices,
+                group.lru_slots,
+                request_state_indices,
+                self.hot_buffer_stride,
+                width,
+                group.prefetch_stats,
+                None,
+                hot.attention_block_stride,
+                request_ids[:num_rows],
+                block_table,
+                block_size,
+                None,
+                swap_host_physical_rows,
+                swap_device_physical_rows,
+                swap_counts,
+                device_handle.block_table,
+                device_handle.view.block_size if device_handle.view is not None else 0,
+                None,
+            )
+            self.cache_ops.hisparse_gather_compact(
+                self.host_cache,
+                hot.cache,
+                swap_host_physical_rows,
+                swap_device_physical_rows,
+                swap_counts,
+            )
 
 
 class HiSparseSlotInvalidator:

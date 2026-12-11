@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_HISPARSE_PREFETCH: str | None = None
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1164,6 +1165,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
     ),
+    # Experimental HiSparse predictive prefetch, as "A<d>:<multiple>": each
+    # sparse-attention layer l predicts its top-k from the attention input of
+    # layer l-d and makes multiple x top-k predicted rows resident in its hot
+    # buffer before it runs. Unset (the default) disables it. See
+    # vllm/v1/hisparse/prefetch.py.
+    "VLLM_HISPARSE_PREFETCH": lambda: os.getenv("VLLM_HISPARSE_PREFETCH") or None,
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by

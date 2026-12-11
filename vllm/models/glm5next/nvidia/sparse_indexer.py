@@ -19,7 +19,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
-from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk, get_indexer_topk
 from vllm.model_executor.layers.sparse_attn_indexer import (
     _merge_dcp_topk_global,
     as_fp32_logits,
@@ -775,6 +775,83 @@ def sparse_attn_indexer_kpool(
         topk_indices_buffer[: out.shape[0], : out.shape[-1]] = out
 
     return topk_indices_buffer
+
+
+def predict_kpool_decode_topk(
+    q_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    positions: torch.Tensor,
+    metadata: DeepseekV32IndexerMetadata,
+    kv_cache: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    head_dim: int,
+    max_pool_len: int,
+    index_kpool: int,
+    num_pools: int,
+    topk: SparseIndexerTopk,
+    logits_dtype: torch.dtype,
+) -> int:
+    """Predict a decode top-k from another query without touching any cache.
+
+    Scores `q_fp8` and `weights` (one row per decode token, from the indexer
+    query path on another hidden state) against the kpool index K cache with
+    the real decode path's logits kernel and metadata. Keeps the top
+    `num_pools` pools of each request's first decode row and expands them,
+    with the request's incomplete tail pool, into `out[:num_requests]` as
+    request-relative token positions. Writes nothing else; returns the number
+    of requests. The caller ensures a pure, uniform (unpadded) decode step.
+    """
+    decode = metadata.decode
+    assert decode is not None and not decode.requires_padding
+    num_decode_tokens = metadata.num_decode_tokens
+    num_requests = decode.decode_lens.shape[0]
+    next_n = num_decode_tokens // num_requests
+    num_rows = num_requests * next_n
+    kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache=False)
+    q = q_fp8[:num_decode_tokens].reshape(num_requests, next_n, *q_fp8.shape[1:])
+    seq_lens = decode.seq_lens[:num_requests]
+    q_scale, decode_weights = mqa_logits_mx_inputs(
+        q, None, weights[:num_rows], logits_dtype
+    )
+    logits = as_fp32_logits(
+        fp8_fp4_paged_mqa_logits(
+            (q, q_scale),
+            kv_cache,
+            decode_weights,
+            seq_lens,
+            decode.block_table,
+            decode.schedule_metadata,
+            max_model_len=max_pool_len,
+            logits_dtype=logits_dtype,
+            indices=decode.indices,
+        ),
+        seq_lens.view(-1),
+    )
+    # Keep the real logits' row stride: the top-k kernels size their work by it.
+    first_rows = logits.unflatten(0, (num_requests, next_n))[:, 0]
+    first_logits = torch.empty_strided(
+        first_rows.shape,
+        (logits.stride(0), 1),
+        dtype=logits.dtype,
+        device=logits.device,
+    )
+    first_logits.copy_(first_rows)
+    row_ends = SparseIndexerTopk._row_ends(seq_lens, next_n, num_rows)
+    first_row_ends = row_ends.view(num_requests, next_n)[:, :1].contiguous()
+    pool_topk = torch.empty(
+        (num_requests, num_pools), dtype=torch.int32, device=logits.device
+    )
+    topk(first_logits, first_row_ends, 1, pool_topk, num_pools, metadata.max_seq_len)
+    first_positions = positions[:num_rows].view(num_requests, next_n)[:, 0]
+    kpool_ops.expand_pools_and_append_tail(
+        pool_topk,
+        first_positions.contiguous(),
+        index_kpool,
+        seq_offset=1,
+        out=out,
+    )
+    return num_requests
 
 
 @CustomOp.register("sparse_attn_indexer_kpool")
