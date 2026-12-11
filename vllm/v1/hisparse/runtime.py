@@ -658,17 +658,20 @@ class HiSparseIndexGroup:
         # Predictive prefetch counters (hits, misses), only when it is enabled.
         self.prefetch_stats: torch.Tensor | None = None
         self.prefetch_stats_host: torch.Tensor | None = None
-        # Prefetch recall counters (see accumulate_prefetch_diagnostics).
+        # Cumulative per-layer counters (see accumulate_layer_diagnostics),
+        # only with VLLM_HISPARSE_PREFETCH=...:diag.
         self.prefetch_diag: torch.Tensor | None = None
         self.prefetch_diag_host: torch.Tensor | None = None
 
-    def enable_prefetch_stats(self, diagnostics: bool = False) -> None:
+    def enable_prefetch_stats(self) -> None:
         if self.prefetch_stats is None:
             self.prefetch_stats = torch.zeros_like(self.swap_stats)
             self.prefetch_stats_host = torch.empty(
                 2, dtype=self.swap_stats.dtype, device="cpu", pin_memory=True
             )
-        if diagnostics and self.prefetch_diag is None:
+
+    def enable_layer_diagnostics(self) -> None:
+        if self.prefetch_diag is None:
             from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
 
             num_fields = len(PREFETCH_DIAG_FIELDS)
@@ -876,8 +879,6 @@ class HiSparseRuntime:
         group.swap_stats.zero_()
         if group.prefetch_stats is not None:
             group.prefetch_stats.zero_()
-        if group.prefetch_diag is not None:
-            group.prefetch_diag.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
     def invalidate_sorted_slots(

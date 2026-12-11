@@ -26,8 +26,9 @@ of layer `l - d`:
    `l` on the predicted rows, with scratch outputs. This changes only layer
    `l`'s hot-buffer LRU state and hot rows. Layer `l`'s own resolve later runs
    on the same stream, unchanged: it sees the prefetched rows as hits and
-   copies the remaining misses. Attention reads only the rows that its exact
-   top-k selects, so greedy outputs must not change.
+   copies the remaining misses (the corrective transfer). Attention reads
+   only the rows that its exact top-k selects, so greedy outputs must not
+   change.
 3. Ordering. The prefetch for `l` starts after every earlier sparse layer's
    attention, because the predictor runs before the sublayer of a linear
    attention source and after the sublayer of a sparse-attention source
@@ -42,8 +43,8 @@ prefill, mixed, padded (non-uniform) and piecewise-graph batches.
 
 Enable
 ------
-`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all][:diag]`, e.g. `A4:2.0` or
-`A1:1.25`. The model logs the mode and the target layers once at startup.
+`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all][:diag][:nomark]` (e.g. `A4:2.0`,
+`A1:1.25`) or `off:diag`. The model logs the mode and the layers once.
 
 - `A0:<multiple>` is a validation mode: each target predicts from its own
   attention input, just before its own sublayer. At `A0:1.0:all` the
@@ -51,13 +52,25 @@ Enable
   so the exact resolve should copy almost nothing.
 - `:all` predicts every decode row of a request (all speculative rows), not
   only the first. It needs `rows x (K' + tail) <= device_buffer_size`.
-- `:diag` adds GPU-only recall counters, computed after each target's
-  attention (see `accumulate_prefetch_diagnostics`). They cost time.
+- `:diag` adds per-layer counters (`PREFETCH_DIAG_FIELDS`) for every sparse
+  layer and the MTP layer, computed on the compute stream after each layer's
+  attention (see `accumulate_layer_diagnostics`). They cost compute time:
+  time TPOT without `:diag`.
+- `off:diag` runs the counters only: no predictor, prefetch or marker kernel
+  apart from the counters' own.
+- Marker kernels (`hisparse_prefetch_marker_kernel`, off with `:nomark`)
+  delimit the added work in profiler traces. Grid x is the layer id + 1,
+  grid y the phase: 1/2 predictor start/end (compute stream), 3/4 counters
+  start/end (compute stream), 5/6 prefetch resolve+gather start/end (the
+  layer's copy stream).
 
-Counters: the HiSparse connector stats add "prefetch copied rows" (predicted
-rows that the prefetch copied) and "prefetch resident rows" (predicted rows
-already resident); "hot-buffer misses" are the exact rows that the real
-resolve still copied. `:diag` adds the "diag" fields.
+Counters: the HiSparse connector stats add "prefetch copied rows" and
+"prefetch resident rows"; "hot-buffer misses" are the exact rows that the
+real resolve still copied. With `:diag`, the stats line adds the "diag"
+totals, and `VLLM_HISPARSE_DIAG_OUT=<dir>` makes TP rank 0 write cumulative
+per-layer counters to `<dir>/hisparse_layer_stats.jsonl` every
+`VLLM_HISPARSE_DIAG_EVERY` engine steps and at shutdown
+(`HiSparseLayerStatsWriter`).
 
 Limits
 ------
@@ -76,7 +89,10 @@ Limits
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -84,51 +100,93 @@ import regex as re
 import torch
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
 from vllm.v1.hisparse.runtime import (
     ResolvedHiSparseConfig,
     _check_residency_shared_memory,
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
+    from vllm.v1.hisparse.runtime import (
+        HiSparseCacheHandle,
+        HiSparseIndexGroup,
+        HiSparseRuntime,
+    )
+
+logger = init_logger(__name__)
 
 _DISTANCE_PATTERN = re.compile(r"^[Aa](\d+)$")
 _MULTIPLE_PATTERN = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)$")
-_FLAGS = frozenset({"all", "diag"})
+_FLAGS = frozenset({"all", "diag", "nomark"})
 
-# Fields of HiSparseIndexGroup.prefetch_diag, in order.
+# Per-layer counters in HiSparseIndexGroup.prefetch_diag, in order. Rows are
+# host-backed KV rows (device pages excluded), counted once per request and
+# layer forward; see accumulate_layer_diagnostics.
 PREFETCH_DIAG_FIELDS = (
-    "prefetch_diag_exact_first_rows",
-    "prefetch_diag_predicted_first_rows",
-    "prefetch_diag_exact_misses",
-    "prefetch_diag_predicted_misses",
-    "prefetch_diag_first_row_misses",
+    "forwards",
+    "exact_rows",
+    "exact_rows_covered",
+    "exact_first_rows",
+    "exact_first_rows_covered",
+    "corrective_rows",
+    "predicted_misses",
+    "predicted_rows",
+    "prefetch_copied_rows",
 )
+
+# Marker phases (grid y of hisparse_prefetch_marker_kernel).
+MARK_PREDICTOR_START = 1
+MARK_PREDICTOR_END = 2
+MARK_DIAG_START = 3
+MARK_DIAG_END = 4
+MARK_PREFETCH_START = 5
+MARK_PREFETCH_END = 6
 
 
 @dataclass(frozen=True, slots=True)
 class HiSparsePrefetchSpec:
-    distance: int
+    """`distance` is None for `off` (counters only)."""
+
+    distance: int | None
     multiple: float
     all_rows: bool = False
     diagnostics: bool = False
+    markers: bool = True
+
+    @property
+    def predict(self) -> bool:
+        return self.distance is not None
 
     def num_pools(self, top_k_pools: int) -> int:
         return math.ceil(self.multiple * top_k_pools)
 
 
 def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | None:
-    """Parse `A<d>:<multiple>[:all][:diag]`; None or empty disables prefetch."""
+    """Parse `A<d>:<multiple>[:all][:diag][:nomark]` or `off[:diag]`.
+
+    None, an empty value and a plain `off` disable everything.
+    """
     if value is None or not value.strip():
         return None
     parts = value.strip().split(":")
+    if parts[0].lower() == "off":
+        flags = {part.lower() for part in parts[1:]}
+        if not flags <= {"diag"}:
+            raise ValueError(
+                f"VLLM_HISPARSE_PREFETCH={value!r}: 'off' takes only ':diag'."
+            )
+        if "diag" not in flags:
+            return None
+        return HiSparsePrefetchSpec(None, 0.0, diagnostics=True)
     distance = _DISTANCE_PATTERN.match(parts[0])
     multiple = _MULTIPLE_PATTERN.match(parts[1]) if len(parts) > 1 else None
     flags = {part.lower() for part in parts[2:]}
     if distance is None or multiple is None or not flags <= _FLAGS:
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: expected "
-            "'A<d>:<multiple>[:all][:diag]', e.g. 'A4:2.0' or 'A0:1.0:all:diag'."
+            "'A<d>:<multiple>[:all][:diag][:nomark]' or 'off:diag', e.g. "
+            "'A4:2.0' or 'A0:1.0:all:diag'."
         )
     if float(multiple.group(1)) <= 0:
         raise ValueError(f"VLLM_HISPARSE_PREFETCH={value!r}: need multiple > 0.")
@@ -137,7 +195,20 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
         float(multiple.group(1)),
         all_rows="all" in flags,
         diagnostics="diag" in flags,
+        markers="nomark" not in flags,
     )
+
+
+@triton.jit
+def hisparse_prefetch_marker_kernel(out_ptr):
+    # Does no work: its name and grid (layer + 1, phase) mark a trace.
+    tl.store(out_ptr + tl.program_id(1), tl.program_id(0))
+
+
+def launch_marker(buffer: torch.Tensor, layer_idx: int, phase: int) -> None:
+    """Launch the marker kernel on the current stream; `buffer` holds >= 8
+    int32."""
+    hisparse_prefetch_marker_kernel[(layer_idx + 1, phase)](buffer, num_warps=1)
 
 
 @dataclass(slots=True)
@@ -216,7 +287,8 @@ def _host_rows(
     """Host rows that the resolver would load for request-relative positions.
 
     Mirrors `translate_topk_entry`: -1 for invalid positions, for requests
-    without state and for pages that the device holds.
+    without state and for pages that the device holds. `batch_rows` must be
+    valid batch rows.
     """
     positions = logical.long()
     blocks = torch.div(positions, block_size, rounding_mode="floor")
@@ -242,82 +314,262 @@ def _host_rows(
     return rows
 
 
-def _count_members(reference: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
-    """Number of valid (>= 0) entries of each row of `queries` that its row
-    of `reference` holds."""
-    ordered = reference.sort(dim=1).values.contiguous()
-    index = torch.searchsorted(ordered, queries.contiguous())
-    index = index.clamp_(max=ordered.shape[1] - 1)
-    found = (ordered.gather(1, index) == queries) & (queries >= 0)
-    return found.sum()
+@dataclass(slots=True)
+class _KeyContext:
+    """Turns positions into (request, host row) keys: request x rows + row."""
+
+    runtime: HiSparseRuntime
+    device_handle: HiSparseCacheHandle
+    block_size: int
+
+    @property
+    def num_host_rows(self) -> int:
+        return self.runtime.host_cache.shape[0]
+
+    def keys(self, logical: torch.Tensor, request_rows: torch.Tensor) -> torch.Tensor:
+        """[rows, width] keys of request-relative positions, -1 when the row
+        has no request or the position is not host-backed."""
+        host_block_table = self.device_handle.host_block_table
+        request_state_indices = self.runtime.request_state_indices
+        assert host_block_table is not None and request_state_indices is not None
+        rows = _host_rows(
+            logical,
+            request_rows.clamp(min=0),
+            host_block_table,
+            self.device_handle.block_table,
+            request_state_indices,
+            self.block_size,
+            self.num_host_rows,
+        )
+        valid = (rows >= 0) & (request_rows >= 0)[:, None]
+        return torch.where(valid, request_rows[:, None] * self.num_host_rows + rows, -1)
+
+    def plan_keys(
+        self,
+        host_rows: torch.Tensor,
+        device_rows: torch.Tensor,
+        counts: torch.Tensor,
+        request_rows: torch.Tensor,
+    ) -> torch.Tensor:
+        """Flat keys of the rows that a resolver's compact swap plan copies.
+
+        A request's entries start at its first row and stay in its rows, so
+        each entry's row gives its request.
+        """
+        width = host_rows.shape[1]
+        listed = torch.arange(width, device=host_rows.device)[None, :] < counts[:, None]
+        valid = listed & (device_rows >= 0) & (host_rows >= 0)
+        valid &= (request_rows >= 0)[:, None]
+        keys = request_rows[:, None] * self.num_host_rows + host_rows.long()
+        return torch.where(valid, keys, -1).reshape(-1)
 
 
-def accumulate_prefetch_diagnostics(
+def _first_of_run(keys: torch.Tensor) -> torch.Tensor:
+    """Sorted flat `keys` with repeats and invalid (< 0) entries set to -1."""
+    ordered = keys.reshape(-1).sort().values
+    previous = torch.cat((ordered.new_full((1,), -1), ordered[:-1]))
+    return torch.where((ordered >= 0) & (ordered != previous), ordered, -1)
+
+
+def _count_in(sorted_reference: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
+    """Number of valid (>= 0) `queries` that the sorted 1-D reference holds."""
+    queries = queries.reshape(-1)
+    index = torch.searchsorted(sorted_reference, queries)
+    index = index.clamp_(max=sorted_reference.numel() - 1)
+    return ((sorted_reference[index] == queries) & (queries >= 0)).sum()
+
+
+def first_rows_of_requests(request_rows: torch.Tensor) -> torch.Tensor:
+    """Rows that start a request's run of decode rows (rows are grouped)."""
+    previous = torch.cat((request_rows.new_full((1,), -1), request_rows[:-1]))
+    return (request_rows >= 0) & (request_rows != previous)
+
+
+@dataclass(slots=True)
+class PredictedRows:
+    """A layer's prediction in this forward, as its prefetch resolved it."""
+
+    logical: torch.Tensor  # [P, W] request-relative positions
+    request_rows: torch.Tensor  # [P] batch row of each row, -1 for none
+    first_rows: torch.Tensor  # [P] whether the row predicts a first row
+    scratch: HiSparsePrefetchScratch  # holds the prefetch's swap plan
+
+
+def accumulate_layer_diagnostics(
     runtime: HiSparseRuntime,
     device_handle: HiSparseCacheHandle,
     *,
-    exact_first_rows: torch.Tensor,
-    predicted_first_rows: torch.Tensor,
-    predicted_requests: torch.Tensor,
-    rows_per_request: int,
+    exact_logical: torch.Tensor,
+    request_rows: torch.Tensor,
     block_size: int,
+    predicted: PredictedRows | None,
 ) -> None:
-    """Add one step's prefetch recall to `runtime.index_group.prefetch_diag`.
+    """Add one layer forward to `runtime.index_group.prefetch_diag`.
 
-    Run on the compute stream after the layer's attention, so that the exact
-    resolve's swap plan is final. Inputs are request-relative positions with
-    one row per request: the exact top-k of its first decode row, the
-    prediction for that row, and all predicted rows of the request. Counted
-    in host rows (device pages excluded), as `PREFETCH_DIAG_FIELDS`:
+    Run on the compute stream after the layer's attention, when its exact
+    top-k (`exact_logical`, one row per decode token), its resolve's swap
+    plan and the prefetch's swap plan are final. `request_rows` maps each
+    decode row to its batch row (-1 for padding). Rows are host-backed KV
+    rows, counted once per request (distinct across its decode rows), as
+    `PREFETCH_DIAG_FIELDS`:
 
-    0. exact rows of the first decode rows,
-    1. of those, rows that the first-row prediction holds,
-    2. rows that the exact resolve copied (all decode rows),
-    3. of those, rows that the request's prediction holds,
-    4. of those, rows that the first decode row's exact top-k holds.
+    - forwards: layer forwards counted (the MTP layer runs once per draft
+      step);
+    - exact_rows: rows of the exact top-k of all decode rows;
+    - exact_rows_covered: of those, rows in the request's predicted set;
+    - exact_first_rows / exact_first_rows_covered: the same for the first
+      decode row of each request against the first-row prediction;
+    - corrective_rows: rows that the exact resolve copied;
+    - predicted_misses: of those, rows in the request's predicted set
+      (about 0 when the prefetch works);
+    - predicted_rows: rows of the predicted set;
+    - prefetch_copied_rows: rows that the prefetch copied (the others in the
+      predicted set were already resident).
 
     GPU only, static shapes, no host sync.
     """
     group = runtime.index_group
     diag = group.prefetch_diag
-    host_block_table = device_handle.host_block_table
-    request_state_indices = runtime.request_state_indices
-    assert diag is not None and host_block_table is not None
-    assert request_state_indices is not None
-    num_requests = exact_first_rows.shape[0]
-    device = diag.device
-    batch_rows = torch.arange(num_requests, device=device)
-
-    def host_rows(logical: torch.Tensor) -> torch.Tensor:
-        return _host_rows(
-            logical,
-            batch_rows,
-            host_block_table,
-            device_handle.block_table,
-            request_state_indices,
-            block_size,
-            runtime.host_cache.shape[0],
-        )
-
-    exact = host_rows(exact_first_rows)
-    predicted_first = host_rows(predicted_first_rows)
-    predicted = host_rows(predicted_requests)
+    assert diag is not None
+    context = _KeyContext(runtime, device_handle, block_size)
+    request_rows = request_rows.long()
+    num_rows = exact_logical.shape[0]
+    exact = context.keys(exact_logical, request_rows)
+    exact_distinct = _first_of_run(exact)
+    first = first_rows_of_requests(request_rows)
+    # A row's positions are distinct, so its keys are too.
+    exact_first = torch.where(first[:, None], exact, -1).reshape(-1)
     shared = group.shared_topk
-    num_rows = num_requests * rows_per_request
-    plan_width = rows_per_request * shared.swap_host_physical_rows.shape[1]
-    misses = shared.swap_host_physical_rows[:num_rows].reshape(num_requests, -1)
-    loaded = shared.swap_device_physical_rows[:num_rows].reshape(num_requests, -1)
-    counts = shared.swap_counts[:num_rows].reshape(num_requests, -1).sum(dim=1)
-    listed = torch.arange(plan_width, device=device)[None, :] < counts[:, None]
-    misses = torch.where(listed & (loaded >= 0), misses.long(), -1)
-    diag.add_(
-        torch.stack(
-            (
-                (exact >= 0).sum(),
-                _count_members(predicted_first, exact),
-                (misses >= 0).sum(),
-                _count_members(predicted, misses),
-                _count_members(exact, misses),
-            )
-        )
+    corrective = context.plan_keys(
+        shared.swap_host_physical_rows[:num_rows],
+        shared.swap_device_physical_rows[:num_rows],
+        shared.swap_counts[:num_rows],
+        request_rows,
     )
+    zero = diag.new_zeros(())
+    values = [
+        diag.new_ones(()),
+        (exact_distinct >= 0).sum(),
+        zero,
+        (exact_first >= 0).sum(),
+        zero,
+        (corrective >= 0).sum(),
+        zero,
+        zero,
+        zero,
+    ]
+    if predicted is not None:
+        predicted_rows = predicted.request_rows.long()
+        keys = context.keys(predicted.logical, predicted_rows)
+        ordered = keys.reshape(-1).sort().values
+        first_ordered = (
+            torch.where(predicted.first_rows[:, None], keys, -1)
+            .reshape(-1)
+            .sort()
+            .values
+        )
+        num_predicted = predicted.logical.shape[0]
+        scratch = predicted.scratch
+        copied = context.plan_keys(
+            scratch.swap_host_physical_rows[:num_predicted],
+            scratch.swap_device_physical_rows[:num_predicted],
+            scratch.swap_counts[:num_predicted],
+            predicted_rows,
+        )
+        values[2] = _count_in(ordered, exact_distinct)
+        values[4] = _count_in(first_ordered, exact_first)
+        values[6] = _count_in(ordered, corrective)
+        values[7] = (_first_of_run(ordered) >= 0).sum()
+        values[8] = (copied >= 0).sum()
+    diag.add_(torch.stack(values))
+
+
+class HiSparseLayerStatsWriter:
+    """Writes cumulative per-layer counters as JSON lines (TP rank 0).
+
+    Every `every` engine steps it copies each layer's `prefetch_diag` to
+    pinned memory without blocking and writes the line once the copy is done
+    (a later step). `close()` syncs once and writes the final line.
+    """
+
+    FILE_NAME = "hisparse_layer_stats.jsonl"
+
+    def __init__(
+        self,
+        layers: list[tuple[str, str, HiSparseIndexGroup]],
+        out_dir: str,
+        every: int,
+        prefetch: str | None,
+    ) -> None:
+        self.layers = layers
+        self.every = max(1, every)
+        self.prefetch = prefetch
+        os.makedirs(out_dir, exist_ok=True)
+        self.path = os.path.join(out_dir, self.FILE_NAME)
+        self.host = torch.empty(
+            (len(layers), len(PREFETCH_DIAG_FIELDS)),
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=True,
+        )
+        self.event = torch.Event()
+        self.steps = 0
+        self.pending_step: int | None = None
+        logger.info(
+            "HiSparse per-layer counters for layers %s go to %s every %d steps.",
+            [layer_id for layer_id, _, _ in layers],
+            self.path,
+            self.every,
+        )
+
+    def step(self, capturing: bool) -> None:
+        self.steps += 1
+        if self.pending_step is not None and self.event.query():
+            self._write(self.pending_step, final=False)
+            self.pending_step = None
+        if self.pending_step is None and not capturing and self.steps % self.every == 0:
+            self._snapshot(blocking=False)
+            self.pending_step = self.steps
+
+    def close(self) -> None:
+        try:
+            torch.accelerator.synchronize()
+            if self.pending_step is not None:
+                self._write(self.pending_step, final=False)
+                self.pending_step = None
+            self._snapshot(blocking=True)
+            self._write(self.steps, final=True)
+        except RuntimeError as error:
+            logger.warning("HiSparse per-layer counters not written: %s", error)
+
+    def _snapshot(self, blocking: bool) -> None:
+        for index, (_, _, group) in enumerate(self.layers):
+            assert group.prefetch_diag is not None
+            self.host[index].copy_(group.prefetch_diag, non_blocking=not blocking)
+        if not blocking:
+            self.event.record()
+
+    def _write(self, step: int, final: bool) -> None:
+        layers = {}
+        for (layer_id, name, group), values in zip(
+            self.layers, self.host.tolist(), strict=True
+        ):
+            counters = dict(zip(PREFETCH_DIAG_FIELDS, values, strict=True))
+            counters["exact_rows_not_covered"] = (
+                counters["exact_rows"] - counters["exact_rows_covered"]
+            )
+            counters["prefetch_resident_rows"] = (
+                counters["predicted_rows"] - counters["prefetch_copied_rows"]
+            )
+            counters["row_bytes"] = group.stats_row_bytes
+            counters["name"] = name
+            layers[layer_id] = counters
+        line = {
+            "step": step,
+            "time": time.time(),
+            "final": final,
+            "prefetch": self.prefetch,
+            "layers": layers,
+        }
+        with open(self.path, "a") as file:
+            file.write(json.dumps(line) + "\n")

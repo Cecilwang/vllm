@@ -67,6 +67,8 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_HISPARSE_PREFETCH: str | None = None
+    VLLM_HISPARSE_DIAG_OUT: str | None = None
+    VLLM_HISPARSE_DIAG_EVERY: int = 100
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1175,6 +1177,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buffer before it runs. Unset (the default) disables it. See
     # vllm/v1/hisparse/prefetch.py.
     "VLLM_HISPARSE_PREFETCH": lambda: os.getenv("VLLM_HISPARSE_PREFETCH") or None,
+    # Directory for the HiSparse per-layer counters of VLLM_HISPARSE_PREFETCH
+    # "...:diag": TP rank 0 appends cumulative counters as JSON lines to
+    # hisparse_layer_stats.jsonl. Unset writes no file.
+    "VLLM_HISPARSE_DIAG_OUT": lambda: os.getenv("VLLM_HISPARSE_DIAG_OUT") or None,
+    # Engine steps between two lines of the HiSparse per-layer counter file.
+    "VLLM_HISPARSE_DIAG_EVERY": lambda: int(
+        os.getenv("VLLM_HISPARSE_DIAG_EVERY", "100")
+    ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by
@@ -2638,6 +2648,9 @@ def compile_factors() -> dict[str, object]:
         # Expert-load dump directory; the counting runs in eager or CUDA graph
         # regions only (DeepSeek-V4.1 on ROCm is not torch.compiled).
         "VLLM_DSV41_EXPERT_COUNTS",
+        # HiSparse per-layer counter file and its interval: host-side output.
+        "VLLM_HISPARSE_DIAG_OUT",
+        "VLLM_HISPARSE_DIAG_EVERY",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.

@@ -12,8 +12,10 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
+import regex as re
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.stats import (
     HiSparseKVConnectorStats,
@@ -22,12 +24,16 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
+from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
-from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
+from vllm.v1.hisparse.prefetch import (
+    PREFETCH_DIAG_FIELDS,
+    HiSparseLayerStatsWriter,
+)
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseHostPool,
@@ -81,7 +87,9 @@ def _allocate_dma_descriptors(size: int) -> _DMADescriptors:
     )
 
 
+logger = init_logger(__name__)
 _METRICS_INTERVAL = 2000
+_LAYER_ID_PATTERN = re.compile(r"layers\.(\d+)\.")
 
 
 def _get_hisparse_cache(
@@ -366,6 +374,8 @@ class HiSparseConnectorWorker:
         self._metrics_calls = 0
         self._metrics_event = torch.Event()
         self._metrics_pending = False
+        self._diag_reported: dict[int, list[int]] = {}
+        self._layer_stats = self._create_layer_stats_writer()
         self._init_dma()
         if self.is_host_writer:
             for layer_index, handle in enumerate(cache_handles):
@@ -583,16 +593,27 @@ class HiSparseConnectorWorker:
                             copied, resident, copied * group.stats_row_bytes
                         )
                 if group.prefetch_diag_host is not None:
+                    # The counters are cumulative; the stats line takes deltas.
                     values = group.prefetch_diag_host.tolist()
-                    if any(values):
+                    reported = self._diag_reported.get(id(group), [0] * len(values))
+                    self._diag_reported[id(group)] = values
+                    delta = [now - before for now, before in zip(values, reported)]
+                    if any(delta):
                         stats.record_prefetch_diagnostics(
-                            dict(zip(PREFETCH_DIAG_FIELDS, values, strict=True))
+                            {
+                                f"prefetch_diag_{name}": value
+                                for name, value in zip(
+                                    PREFETCH_DIAG_FIELDS, delta, strict=True
+                                )
+                            }
                         )
             self._metrics_pending = False
             if stats.is_empty():
                 stats = None
 
         self._metrics_calls += 1
+        if self._layer_stats is not None:
+            self._layer_stats.step(self.backend.is_current_stream_capturing())
         if (
             self._metrics_calls % _METRICS_INTERVAL == 0
             and not self._metrics_pending
@@ -615,7 +636,6 @@ class HiSparseConnectorWorker:
                     group.prefetch_diag_host.copy_(
                         group.prefetch_diag, non_blocking=True
                     )
-                    group.prefetch_diag.zero_()
                 group.copy_stream.wait_stream(compute_stream)
             self._metrics_event.record()
             self._metrics_pending = True
@@ -1022,9 +1042,39 @@ class HiSparseConnectorWorker:
             completed.extend(transfer_ids)
         return enqueued, completed
 
+    def _create_layer_stats_writer(self) -> HiSparseLayerStatsWriter | None:
+        """Per-layer counter file, on TP rank 0 when VLLM_HISPARSE_DIAG_OUT is
+        set and the prefetch counters (`:diag`) are on."""
+        out_dir = envs.VLLM_HISPARSE_DIAG_OUT
+        if not out_dir or get_tp_group().rank_in_group != 0:
+            return None
+        layers = []
+        for layer_name, cache in self._group_leaders:
+            group = cache.runtime.index_group
+            if group.prefetch_diag is None:
+                continue
+            match = _LAYER_ID_PATTERN.search(layer_name)
+            layer_id = match.group(1) if match is not None else layer_name
+            layers.append((layer_id, layer_name, group))
+        if not layers:
+            logger.warning(
+                "VLLM_HISPARSE_DIAG_OUT is set, but no layer has counters; "
+                "set VLLM_HISPARSE_PREFETCH=...:diag (e.g. off:diag)."
+            )
+            return None
+        return HiSparseLayerStatsWriter(
+            layers,
+            out_dir,
+            envs.VLLM_HISPARSE_DIAG_EVERY,
+            envs.VLLM_HISPARSE_PREFETCH,
+        )
+
     def shutdown(self) -> None:
         if not self._initialized:
             return
+        if self._layer_stats is not None:
+            self._layer_stats.close()
+            self._layer_stats = None
         if self._slot_mapping_staging is not None:
             self._slot_mapping_staging.stream.synchronize()
         if self.dma_stream is not None:

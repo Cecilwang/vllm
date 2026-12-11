@@ -80,20 +80,19 @@ def test_prefetch_snapshot_reduce_and_aggregate():
 
 
 def test_prefetch_diagnostics_reduce():
-    from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
-
     stats = HiSparseKVConnectorStats()
-    stats.record_prefetch_diagnostics(dict(zip(PREFETCH_DIAG_FIELDS, range(1, 6))))
+    stats.record_prefetch_diagnostics(
+        {"prefetch_diag_exact_rows": 7, "prefetch_diag_corrective_rows": 2}
+    )
     other = HiSparseKVConnectorStats()
-    other.record_prefetch_diagnostics(dict(zip(PREFETCH_DIAG_FIELDS, range(10, 15))))
+    other.record_prefetch_diagnostics(
+        {"prefetch_diag_exact_rows": 3, "prefetch_diag_corrective_rows": 1}
+    )
     stats.aggregate(other)
 
     reduced = stats.reduce()
-    assert reduced["HiSparse diag exact first rows"] == 11
-    assert reduced["HiSparse diag predicted first rows"] == 13
-    assert reduced["HiSparse diag exact misses"] == 15
-    assert reduced["HiSparse diag predicted misses"] == 17
-    assert reduced["HiSparse diag first row misses"] == 19
+    assert reduced["HiSparse diag exact rows"] == 10
+    assert reduced["HiSparse diag corrective rows"] == 3
 
 
 def test_aggregate_skips_empty_stats():

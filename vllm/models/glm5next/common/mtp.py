@@ -35,6 +35,7 @@ from vllm.models.glm5next.nvidia.specialized_decode.runtime import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from .hisparse_prefetch import register_hisparse_counted_layer
 from .model import (
     Glm5NextDecoderLayer,
     Glm5NextMLAAttention,
@@ -84,6 +85,7 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             is_mtp_layer=True,
         )
+        register_hisparse_counted_layer(self.mtp_block)
 
     def forward(
         self,
