@@ -47,6 +47,7 @@ from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
     get_sparse_mla_index_group_max_rows,
 )
+from vllm.v1.hisparse.prefetch import register_hisparse_counted_layer
 
 from .glm52_low_latency_gemm import (
     build_glm52_plan,
@@ -94,6 +95,7 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             index_group_builder=index_group_builder,
         )
+        register_hisparse_counted_layer(self.mtp_block)
 
     def forward(
         self,

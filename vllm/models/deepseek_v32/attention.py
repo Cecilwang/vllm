@@ -41,6 +41,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm.models.deepseek_v32 import janus_probe
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops.pcp import (
@@ -337,6 +338,8 @@ class DeepseekV32Attention(MLAAttention):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        if janus_probe.ENABLED:
+            janus_probe.capture(self, positions, hidden_states)
         sequence_parallel = self.uses_fused_sp_shardq()
         full_num_tokens = positions.shape[0]
         cache_positions = positions
@@ -534,6 +537,16 @@ class DeepseekV32Attention(MLAAttention):
             output,
             self.layer_name,
         )
+        if janus_probe.ENABLED and self.indexer is not None:
+            janus_probe.after_selector(
+                self,
+                positions,
+                q_pe,
+                ql_nope,
+                self._fp8_query and prepare_mqa_query,
+                index_q_fp8,
+                index_weights_out,
+            )
         return self.o_proj(output)[0]
 
     @eager_break_during_capture

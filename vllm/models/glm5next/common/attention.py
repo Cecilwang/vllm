@@ -410,6 +410,40 @@ class Indexer(nn.Module):
             positions=positions,
         )
 
+    def prefetch_query(
+        self,
+        hidden_states: torch.Tensor,
+        qr: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: RotaryEmbedding,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """FP8 query and head weights as `forward` builds them, for HiSparse
+        prefetch: no key, no gate score and no cache write."""
+        q, _ = self.wq_b(qr)
+        q = q.view(-1, self.n_head, self.head_dim)
+        _, weights = self.wk_weights_proj(hidden_states)
+        if self.rope_dim > 0:
+            q_pe, q_nope = torch.split(
+                q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+            )
+            # The key that the rotary kernel also rotates is discarded.
+            k_pe = q.new_empty(q.shape[0], 1, self.rope_dim)
+            q_pe, _ = rotary_emb(positions, q_pe, k_pe)
+            q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
+            q = torch.cat([q_pe, q_nope], dim=-1)
+        q = q.view(-1, self.head_dim)
+        q_fp8, q_scale = fwht128_quant_fp8(q)
+        q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
+        q_scale = q_scale.view(-1, self.n_head, 1)
+        weights = _fused_indexer_weight_scale(
+            weights, q_scale, self.softmax_scale * self.n_head**-0.5
+        )
+        if self.n_head < 32:
+            pad = 32 - self.n_head
+            q_fp8 = _pad_indexer_heads(q_fp8, pad)
+            weights = _pad_indexer_heads(weights, pad)
+        return q_fp8, weights
+
 
 class Glm5NextMLAAttention(nn.Module):
     def __init__(
