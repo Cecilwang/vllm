@@ -650,7 +650,12 @@ class SpecializedDecode(LayerStages):
                 layer.hc_attn_base,
                 layer.input_layernorm,
             )
+        prefetch = layer.hisparse_prefetch
+        if prefetch is not None:
+            prefetch.before_sublayer(layer.layer_idx, x, step.positions)
         x, partial = self.attention(layer, x, step)
+        if prefetch is not None:
+            prefetch.after_sublayer(layer.layer_idx)
         boundary = self.reduced_boundary if partial else self.boundary
         residual, post, comb, x = boundary(
             layer,
@@ -680,7 +685,12 @@ class SpecializedDecode(LayerStages):
         if x is None:
             x = backbone.embed_input_ids(input_ids)
         state = (False, None, None, None)
+        prefetch = backbone.hisparse_prefetch
+        if prefetch is not None:
+            prefetch.begin_forward()
         with planned_step():
             for layer in self.layers:
                 x, *state = self.layer(layer, x, *state, step)
+        if prefetch is not None:
+            prefetch.finish_forward()
         return backbone.norm(x)

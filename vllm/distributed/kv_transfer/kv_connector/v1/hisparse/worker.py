@@ -27,6 +27,7 @@ from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.binding import get_kv_sharing_readers
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
+from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseHostPool,
@@ -581,6 +582,12 @@ class HiSparseConnectorWorker:
                         stats.record_prefetch_snapshot(
                             copied, resident, copied * group.stats_row_bytes
                         )
+                if group.prefetch_diag_host is not None:
+                    values = group.prefetch_diag_host.tolist()
+                    if any(values):
+                        stats.record_prefetch_diagnostics(
+                            dict(zip(PREFETCH_DIAG_FIELDS, values, strict=True))
+                        )
             self._metrics_pending = False
             if stats.is_empty():
                 stats = None
@@ -603,6 +610,12 @@ class HiSparseConnectorWorker:
                         group.prefetch_stats, non_blocking=True
                     )
                     group.prefetch_stats.zero_()
+                if group.prefetch_diag is not None:
+                    assert group.prefetch_diag_host is not None
+                    group.prefetch_diag_host.copy_(
+                        group.prefetch_diag, non_blocking=True
+                    )
+                    group.prefetch_diag.zero_()
                 group.copy_stream.wait_stream(compute_stream)
             self._metrics_event.record()
             self._metrics_pending = True
