@@ -46,6 +46,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm.models.deepseek_v32 import janus_probe
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import (
@@ -258,6 +259,8 @@ class DeepseekV32Model(torch.nn.Module):
 
         self.aux_hidden_state_layers = tuple[int, ...]()
         self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+        if janus_probe.ENABLED:
+            janus_probe.attach(self, vllm_config)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -269,6 +272,8 @@ class DeepseekV32Model(torch.nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if janus_probe.ENABLED:
+            janus_probe.begin_step(positions)
         full_num_tokens = positions.shape[0]
         use_sequence_parallel = self.use_sequence_parallel or (
             self.use_residual_sequence_parallel
