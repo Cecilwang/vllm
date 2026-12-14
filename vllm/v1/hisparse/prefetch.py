@@ -43,9 +43,9 @@ prefill, mixed, padded (non-uniform) and piecewise-graph batches.
 
 Enable
 ------
-`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all|:union][:diag][:nomark][:wait]`
-(e.g. `A4:2.0`, `A4:2.0:union`, `S4:2.0`) or `off:diag`. The model logs the mode and the
-layers once.
+`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early]`
+(e.g. `A4:2.0`, `A4:2.0:union`, `S4:2.0`, `A4:1.25:all:early`) or
+`off:diag`. The model logs the mode and the layers once.
 
 - `S<d>` (DeepSeek-V3.2 family only) predicts from
   `input_layernorm_l(A_{l-d} / w_{l-d})`: layer l's norm of the residual
@@ -57,6 +57,16 @@ layers once.
 - `:wait` starts a prefetch only after the source layer's own exact copies
   (in GLM-5.3 the staged copies of the source's followers); the default
   starts it right after the predictor.
+- `:early` (DeepSeek-V3.2 family; every source must be a selector, e.g. A4
+  or S4 on GLM-5.3) starts the predictor right after the source selector's
+  exact top-k, on a predictor stream, instead of after the source's
+  attention on the compute stream. The compute stream joins it just before
+  the target's attention sublayer. Same predictions and counters; only the
+  timing changes (one exception: where the compute stream would take
+  persistent_topk, K' of 512/1024/2048 above 64 rows, the predictor stream
+  takes the per-row top-k, so ties can resolve differently). Not with
+  `:wait` (the source's exact copies are not queued yet at that point) or
+  `A0`.
 
 - `A0:<multiple>` is a validation mode: each target predicts from its own
   attention input, just before its own sublayer. At `A0:1.0:all` the
@@ -77,9 +87,9 @@ layers once.
   apart from the counters' own.
 - Marker kernels (`hisparse_prefetch_marker_kernel`, off with `:nomark`)
   delimit the added work in profiler traces. Grid x is the layer id + 1,
-  grid y the phase: 1/2 predictor start/end (compute stream), 3/4 counters
-  start/end (compute stream), 5/6 prefetch resolve+gather start/end (the
-  layer's copy stream).
+  grid y the phase: 1/2 predictor start/end (compute stream; predictor
+  stream with `:early`), 3/4 counters start/end (compute stream), 5/6
+  prefetch resolve+gather start/end (the layer's copy stream).
 
 Counters: the HiSparse connector stats add "prefetch copied rows" and
 "prefetch resident rows"; "hot-buffer misses" are the exact rows that the
@@ -102,7 +112,9 @@ Limits
 - Only targets with no selector (indexer layer) strictly between the source
   and the target (`d <= 4` for GLM-5.3-Flash and GLM-5.3).
 - The predictor runs on the compute stream and adds its kernels to the decode
-  step. It reads the K cache before layer `l` writes this step's new pool.
+  step (with `:early` it shares the SMs with the compute and copy streams
+  instead). It reads the K cache before layer `l` writes this step's new
+  pool.
 """
 
 from __future__ import annotations
@@ -134,7 +146,7 @@ logger = init_logger(__name__)
 
 _DISTANCE_PATTERN = re.compile(r"^([AaSs])(\d+)$")
 _MULTIPLE_PATTERN = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)$")
-_FLAGS = frozenset({"all", "diag", "nomark", "wait", "union"})
+_FLAGS = frozenset({"all", "diag", "nomark", "wait", "union", "early"})
 
 # Per-layer counters in HiSparseRuntime.prefetch_diag, in order. Rows are
 # host-backed KV rows (device pages excluded), counted once per request and
@@ -176,6 +188,8 @@ class HiSparsePrefetchSpec:
     wait_source: bool = False
     # One predicted set per request from the max of its decode rows' scores.
     union_rows: bool = False
+    # Predict right after the source selector's top-k, on a predictor stream.
+    early: bool = False
 
     @property
     def name(self) -> str:
@@ -192,7 +206,8 @@ class HiSparsePrefetchSpec:
 
 
 def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | None:
-    """Parse `A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:wait]` or
+    """Parse
+    `A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early]` or
     `off[:diag]`.
 
     None, an empty value and a plain `off` disable everything.
@@ -215,14 +230,24 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
     if distance is None or multiple is None or not flags <= _FLAGS:
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: expected "
-            "'A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:wait]' or "
-            "'off:diag', e.g. 'A4:2.0' or 'A4:2.0:union:diag'."
+            "'A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early]'"
+            " or 'off:diag', e.g. 'A4:2.0' or 'A4:1.25:all:early'."
         )
     if float(multiple.group(1)) <= 0:
         raise ValueError(f"VLLM_HISPARSE_PREFETCH={value!r}: need multiple > 0.")
     if {"all", "union"} <= flags:
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: ':all' and ':union' exclude each other."
+        )
+    if {"early", "wait"} <= flags:
+        raise ValueError(
+            f"VLLM_HISPARSE_PREFETCH={value!r}: ':early' and ':wait' exclude "
+            "each other: at the source's top-k its own copies are not queued yet."
+        )
+    if "early" in flags and int(distance.group(2)) == 0:
+        raise ValueError(
+            f"VLLM_HISPARSE_PREFETCH={value!r}: ':early' needs a source layer "
+            "before the target (d >= 1)."
         )
     renorm = distance.group(1) in "Ss"
     if renorm and int(distance.group(2)) == 0:
@@ -236,6 +261,7 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
         renorm=renorm,
         wait_source="wait" in flags,
         union_rows="union" in flags,
+        early="early" in flags,
     )
 
 

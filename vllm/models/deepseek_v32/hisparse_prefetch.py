@@ -11,11 +11,18 @@ is the selector's own indexer query path (the kernels and the call order of
 attention input of layer l - d, scored like the decode path of
 `sparse_attn_indexer` without a cache write. Its prefetch resolves once and
 gathers into the hot buffer of every layer of the group.
+
+With `:early` the source selector's attention calls the predictor right after
+its exact top-k (`DeepseekV32Attention.hisparse_topk_hook`), and the predictor
+runs on a predictor stream; the compute stream joins it just before the
+target's attention sublayer.
 """
 
 from __future__ import annotations
 
+import functools
 import math
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +41,7 @@ from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import fp8_fp4_paged_mqa_logits, mqa_logits_mx_inputs
+from vllm.utils.torch_utils import new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.common import pack_seq_triton
@@ -109,7 +117,58 @@ class _Target:
     source_norm_weight: torch.Tensor | None
     # The copy stream of the source's index group, for `:wait`.
     source_stream: torch.Stream | None
+    # Recorded after the predictor; the target's copy stream waits for it.
     ready_event: torch.Event
+    # `:early`: the scratch set (targets alternate between two), and the
+    # source's top-k point on the compute stream, where the predictor forks.
+    slot: int = 0
+    fork_event: torch.Event | None = None
+
+
+_PREDICTOR_STREAMS: dict[torch.device, torch.Stream] = {}
+
+
+def _predictor_stream(device: torch.device) -> torch.Stream:
+    """The `:early` predictor stream of `device`, created once. Never a pool
+    stream: a pool stream can be the compute stream or another side stream."""
+    stream = _PREDICTOR_STREAMS.get(device)
+    if stream is None:
+        stream = _PREDICTOR_STREAMS[device] = new_unpooled_stream(device)
+    return stream
+
+
+def _run_topk(
+    topk: SparseIndexerTopk,
+    workspace: torch.Tensor | None,
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    next_n: int,
+    out: torch.Tensor,
+    num_topk: int,
+    max_seq_len: int,
+) -> None:
+    """`topk(...)`; with `workspace` (the `:early` predictor stream) the same
+    kernel choice without the engine's shared top-k workspace, which a kernel
+    on the compute stream can use at the same time. There persistent_topk
+    becomes the per-row kernel: its inter-CTA spin barrier needs all its CTAs
+    resident, and kernels on the other streams can hold SMs."""
+    if workspace is None:
+        topk(logits, seq_lens, next_n, out, num_topk, max_seq_len)
+        return
+    num_rows = logits.shape[0]
+    backend = topk.resolve_backend(logits, num_topk, num_rows)
+    if backend == "cooperative":
+        torch.ops._C.cooperative_topk(
+            logits,
+            type(topk)._row_ends(seq_lens, next_n, num_rows),
+            out,
+            workspace,
+            num_topk,
+            max_seq_len,
+        )
+        return
+    assert backend in ("persistent", "per_row"), backend
+    type(topk)._per_row(logits, seq_lens, next_n, out, num_topk)
 
 
 def _predict_decode_topk(
@@ -125,6 +184,7 @@ def _predict_decode_topk(
     topk: SparseIndexerTopk,
     logits_dtype: torch.dtype,
     rows: str,
+    topk_workspace: torch.Tensor | None = None,
 ) -> tuple[int, int]:
     """Score the indexer K cache with another query, without a cache write.
 
@@ -139,7 +199,8 @@ def _predict_decode_topk(
 
     "first" and "all" need a uniform step (every request has the same number
     of decode rows); "union" also takes the padded layout of
-    `sparse_attn_indexer`. Returns (requests, decode rows per request).
+    `sparse_attn_indexer`. `topk_workspace`: see `_run_topk`. Returns
+    (requests, decode rows per request).
     """
     decode = metadata.decode
     assert decode is not None
@@ -177,7 +238,16 @@ def _predict_decode_topk(
         seq_lens.view(-1),
     )
     if rows == "all":
-        topk(logits, seq_lens, next_n, out[:num_rows], num_topk, metadata.max_seq_len)
+        _run_topk(
+            topk,
+            topk_workspace,
+            logits,
+            seq_lens,
+            next_n,
+            out[:num_rows],
+            num_topk,
+            metadata.max_seq_len,
+        )
         return num_requests, next_n
     row_ends = type(topk)._row_ends(seq_lens, next_n, num_rows)
     # Keep the real logits' row stride: the top-k kernels size their work by it.
@@ -206,7 +276,9 @@ def _predict_decode_topk(
         # Below the longest row's end every column is a valid position of
         # that row, so no -inf is left there.
         request_ends = row_ends.view(num_requests, next_n).amax(dim=1, keepdim=True)
-    topk(
+    _run_topk(
+        topk,
+        topk_workspace,
         request_logits,
         request_ends,
         1,
@@ -238,12 +310,26 @@ class DeepseekV32HiSparsePrefetch:
         )
         self._pending: tuple[_Target, torch.Tensor, torch.Tensor] | None = None
         self._launched: list[torch.Stream] = []
+        # `:early`, per target selector: the predictor's end event and the
+        # compute-stream tensors that the predictor reads, kept until the
+        # compute stream waits for that event.
+        self._early_joins: dict[int, tuple[torch.Event, tuple[torch.Tensor, ...]]] = {}
+        # `:early`: the copy stream of this forward's last prefetch per
+        # scratch set.
+        self._slot_streams: list[torch.Stream | None] = [None, None]
         # Predictions of this forward, for the counters of their selectors.
         self._predicted: dict[int, PredictedRows] = {}
         self.num_topk = num_topk
-        self.scratch: HiSparsePrefetchScratch | None = None
-        # Hot-buffer slot maps before each prefetch, for the eviction counter.
-        self.resident_scratch: torch.Tensor | None = None
+        # One scratch set; two with `:early`, where a target's predictor can
+        # start before the previous target's prefetch and counters are done
+        # (targets alternate, see `_Target.slot`).
+        self.scratches: list[HiSparsePrefetchScratch] = []
+        # Hot-buffer slot maps before each prefetch, for the eviction counter;
+        # one per scratch set.
+        self.resident_scratches: list[torch.Tensor] = []
+        self.predictor_stream: torch.Stream | None = None
+        # `:early`: the predictor's own top-k workspace (see `_run_topk`).
+        self.topk_workspace: torch.Tensor | None = None
         self._rows = "all" if spec.all_rows else "union" if spec.union_rows else "first"
         rows_per_request = 1
         if spec.predict:
@@ -262,15 +348,31 @@ class DeepseekV32HiSparsePrefetch:
                     scheduler_config.max_num_batched_tokens,
                     max_rows * rows_per_request,
                 )
-            self.scratch = HiSparsePrefetchScratch.allocate(max_rows, num_topk, device)
+            num_sets = 2 if spec.early else 1
+            self.scratches = [
+                HiSparsePrefetchScratch.allocate(max_rows, num_topk, device)
+                for _ in range(num_sets)
+            ]
             if spec.diagnostics:
-                self.resident_scratch = torch.empty(
-                    (
-                        scheduler_config.max_num_seqs,
-                        targets[0].group.leader.runtime.hot_buffer_stride,
-                    ),
-                    dtype=torch.int32,
-                    device=device,
+                self.resident_scratches = [
+                    torch.empty(
+                        (
+                            scheduler_config.max_num_seqs,
+                            targets[0].group.leader.runtime.hot_buffer_stride,
+                        ),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    for _ in range(num_sets)
+                ]
+            if spec.early:
+                from vllm.model_executor.layers.indexer_topk import (
+                    RADIX_TOPK_WORKSPACE_SIZE,
+                )
+
+                self.predictor_stream = _predictor_stream(device)
+                self.topk_workspace = torch.empty(
+                    RADIX_TOPK_WORKSPACE_SIZE, dtype=torch.uint8, device=device
                 )
             # fused_norm_rope's top-k argument; it fills nothing without an
             # indexer.
@@ -287,9 +389,9 @@ class DeepseekV32HiSparsePrefetch:
                 self._add_counted(group)
         logger.info_once(
             "HiSparse prefetch %s: %s, %d top-k entries per predicted row, "
-            "predicting %s, %s; target selectors %s from source layers %s "
-            "(each prefetch fills its selector's index group); counters on "
-            "for selectors %s, trace markers %s.",
+            "predicting %s %s, prefetching %s; target selectors %s from "
+            "source layers %s (each prefetch fills its selector's index "
+            "group); counters on for selectors %s, trace markers %s.",
             "on" if spec.predict else "off",
             spec.name,
             num_topk,
@@ -298,6 +400,9 @@ class DeepseekV32HiSparsePrefetch:
                 "union": "the union (max score) of each request's decode rows",
                 "first": "the first decode row",
             }[self._rows],
+            "on a predictor stream right after the source selector's top-k"
+            if spec.early
+            else "on the compute stream after the source's attention",
             "after the source's exact copies"
             if spec.wait_source
             else "right after the predictor",
@@ -379,6 +484,8 @@ class DeepseekV32HiSparsePrefetch:
                     ),
                     source_stream=source_stream,
                     ready_event=torch.Event(),
+                    slot=len(targets) % 2 if spec.early else 0,
+                    fork_event=torch.Event() if spec.early else None,
                 )
             )
         if spec.predict and not targets:
@@ -389,6 +496,21 @@ class DeepseekV32HiSparsePrefetch:
             return None
         if not targets and not spec.diagnostics:
             return None
+        if spec.early:
+            no_topk = [
+                target.source_idx
+                for target in targets
+                if target.source_idx not in groups
+                or groups[target.source_idx].attn.skip_topk
+            ]
+            if no_topk:
+                raise ValueError(
+                    f"VLLM_HISPARSE_PREFETCH={envs.VLLM_HISPARSE_PREFETCH}: "
+                    "':early' starts each predictor at its source selector's "
+                    f"top-k, but source layers {no_topk} have no top-k of "
+                    "their own. Use a distance whose sources are selectors "
+                    "(A4 or S4 on GLM-5.3)."
+                )
         num_topk = 0
         if targets:
             num_topk = math.ceil(spec.multiple * top_k)
@@ -403,6 +525,11 @@ class DeepseekV32HiSparsePrefetch:
         prefetch = cls(
             vllm_config, spec, targets, list(groups.values()), num_topk, device
         )
+        if spec.early:
+            for target in targets:
+                groups[target.source_idx].attn.hisparse_topk_hook = functools.partial(
+                    prefetch._predict_early, target.source_idx
+                )
         set_active_hisparse_prefetch(prefetch)
         return prefetch
 
@@ -429,12 +556,20 @@ class DeepseekV32HiSparsePrefetch:
         self._pending = None
         self._launched.clear()
         self._predicted.clear()
+        self._early_joins.clear()
+        self._slot_streams = [None, None]
 
     def before_sublayer(
         self, layer_idx: int, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> None:
         """Called with the hidden state that layer `layer_idx`'s attention is
         about to receive."""
+        join = self._early_joins.pop(layer_idx, None)
+        if join is not None:
+            # `:early`: this attention writes the indexer K cache that the
+            # predictor read. After this wait the compute stream can also
+            # reuse the predictor's inputs (the references drop here).
+            torch.accelerator.current_stream().wait_event(join[0])
         target = self.targets_by_source.get(layer_idx)
         if target is None:
             return
@@ -442,6 +577,15 @@ class DeepseekV32HiSparsePrefetch:
             self._pending = (target, hidden_states, positions)
         else:
             self._prefetch(target, hidden_states, positions)
+
+    def _predict_early(self, source_idx: int) -> None:
+        """`:early`: called by the source selector's attention right after
+        its exact top-k, before its own copies and attention."""
+        pending = self._pending
+        if pending is None or pending[0].source_idx != source_idx:
+            return
+        self._pending = None
+        self._prefetch(*pending)
 
     def after_sublayer(self, layer_idx: int) -> None:
         # Count this layer first: a pending prediction for a later selector
@@ -453,19 +597,25 @@ class DeepseekV32HiSparsePrefetch:
         if pending is None or pending[0].source_idx != layer_idx:
             return
         self._pending = None
-        self._prefetch(*pending)
+        # `:early` predicts from the source's top-k hook only; if that hook
+        # did not run, this forward has no prediction for the target.
+        if not self.spec.early:
+            self._prefetch(*pending)
 
     def finish_forward(self) -> None:
-        """Join every copy stream a prefetch used in this forward.
+        """Join the predictor stream and every copy stream a prefetch used
+        in this forward.
 
-        Each selector's own resolve already joins its stream; this keeps a
-        CUDA-graph capture valid even if that resolve did not run.
+        Each target's attention already joins its predictor and each
+        selector's own resolve joins its copy stream; this keeps a CUDA-graph
+        capture valid even if those did not run.
         """
         self._pending = None
         self._predicted.clear()
-        if not self._launched:
-            return
         compute_stream = torch.accelerator.current_stream()
+        for event, _ in self._early_joins.values():
+            compute_stream.wait_event(event)
+        self._early_joins.clear()
         for copy_stream in self._launched:
             compute_stream.wait_stream(copy_stream)
         self._launched.clear()
@@ -615,8 +765,7 @@ class DeepseekV32HiSparsePrefetch:
             decode.requires_padding or num_tokens % num_requests
         ) and self._rows != "union":
             return
-        scratch = self.scratch
-        assert scratch is not None
+        scratch = self.scratches[target.slot]
         width = scratch.predicted.shape[1]
         if self._rows == "all":
             # One request's positions bound its union in the resolver.
@@ -635,47 +784,74 @@ class DeepseekV32HiSparsePrefetch:
             return
 
         compute_stream = torch.accelerator.current_stream()
-        if self._launched:
-            # The targets share the scratch. The previous target's attention
-            # has already waited for its stream, so this wait costs no time;
-            # it guards the scratch if that target's own resolve did not run.
+        predictor_stream = self.predictor_stream
+        stream = compute_stream if predictor_stream is None else predictor_stream
+        stream_context: AbstractContextManager[Any] = nullcontext()
+        if predictor_stream is not None:
+            # `:early`, at the source selector's top-k. The prefetch two
+            # targets back used this scratch set: that target's attention has
+            # waited for its copy stream and its counters ran before this
+            # point, so this wait costs no time; it guards the scratch if
+            # that resolve did not run.
+            previous = self._slot_streams[target.slot]
+            if previous is not None:
+                compute_stream.wait_stream(previous)
+            fork_event = target.fork_event
+            assert fork_event is not None
+            fork_event.record(compute_stream)
+            predictor_stream.wait_event(fork_event)
+            stream_context = predictor_stream
+        elif self._launched:
+            # The targets share the scratch: wait for the previous target's
+            # prefetch. Its attention has waited for its own rows on that
+            # stream, but this wait also covers its followers' staged copies,
+            # queued there after them.
             compute_stream.wait_stream(self._launched[-1])
-        self._mark(group.selector_idx, MARK_PREDICTOR_START)
-        hidden_states = hidden_states[:num_tokens]
-        positions = positions[:num_tokens]
-        if target.target_norm is not None:
-            assert target.source_norm_weight is not None
-            hidden_states = target.target_norm(
-                hidden_states / target.source_norm_weight
+        inputs = (hidden_states, positions)
+        with stream_context:
+            self._mark(group.selector_idx, MARK_PREDICTOR_START)
+            hidden_states = hidden_states[:num_tokens]
+            positions = positions[:num_tokens]
+            if target.target_norm is not None:
+                assert target.source_norm_weight is not None
+                hidden_states = target.target_norm(
+                    hidden_states / target.source_norm_weight
+                )
+            q_fp8, weights = self._index_query(
+                attn, hidden_states, positions, mla_metadata
             )
-        q_fp8, weights = self._index_query(attn, hidden_states, positions, mla_metadata)
-        predicted = scratch.predicted
-        num_requests, _ = _predict_decode_topk(
-            q_fp8,
-            weights,
-            index_metadata,
-            indexer.k_cache.kv_cache,
-            predicted,
-            head_dim=indexer.head_dim,
-            max_model_len=indexer.max_model_len,
-            num_topk=self.num_topk,
-            topk=self.topk,
-            logits_dtype=indexer.indexer_op.logits_dtype,
-            rows=self._rows,
-        )
-        self._mark(group.selector_idx, MARK_PREDICTOR_END)
-        target.ready_event.record(compute_stream)
+            predicted = scratch.predicted
+            num_requests, _ = _predict_decode_topk(
+                q_fp8,
+                weights,
+                index_metadata,
+                indexer.k_cache.kv_cache,
+                predicted,
+                head_dim=indexer.head_dim,
+                max_model_len=indexer.max_model_len,
+                num_topk=self.num_topk,
+                topk=self.topk,
+                logits_dtype=indexer.indexer_op.logits_dtype,
+                rows=self._rows,
+                topk_workspace=self.topk_workspace,
+            )
+            self._mark(group.selector_idx, MARK_PREDICTOR_END)
+            target.ready_event.record(stream)
+        if predictor_stream is not None:
+            # The target's attention waits for the predictor (before_sublayer)
+            # and the compute stream keeps the inputs allocated until then.
+            self._early_joins[group.selector_idx] = (target.ready_event, inputs)
         copy_stream = runtime.index_group.copy_stream
         copy_stream.wait_event(target.ready_event)
         if self.spec.wait_source and target.source_stream is not None:
             copy_stream.wait_stream(target.source_stream)
         resident = None
-        if self.resident_scratch is not None and group.selector_idx in self.counted:
+        if self.resident_scratches and group.selector_idx in self.counted:
             # The slot maps just before the prefetch resolve, for the
             # eviction counter (same stream, so nothing runs in between).
             with copy_stream:
                 resident = snapshot_resident_rows(
-                    runtime, self.resident_scratch, num_requests
+                    runtime, self.resident_scratches[target.slot], num_requests
                 )
         if self.markers is not None:
             with copy_stream:
@@ -709,6 +885,7 @@ class DeepseekV32HiSparsePrefetch:
             with copy_stream:
                 self._mark(group.selector_idx, MARK_PREFETCH_END)
         self._launched.append(copy_stream)
+        self._slot_streams[target.slot] = copy_stream
         if target.source_stream is not None and self.spec.wait_source:
             self._launched.append(target.source_stream)
         if self.spec.diagnostics and group.selector_idx in self.counted:
