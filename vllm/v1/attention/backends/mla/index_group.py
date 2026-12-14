@@ -20,6 +20,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
+    new_hisparse_stream,
 )
 
 
@@ -350,6 +351,13 @@ class SparseMLAIndexGroupBuilder:
                 else SparseMLAIndexGroup
             )
             workspace_rows = self.max_decode_rows
+            device = self.logical_topk_indices.device
+            # A HiSparse group's side stream is its copy stream.
+            side_stream = (
+                new_hisparse_stream("copy", device)
+                if group_cls is HiSparseMLAIndexGroup
+                else new_unpooled_stream(device)
+            )
             physical_topk_indices = torch.empty(
                 (workspace_rows + 1, self.logical_topk_indices.shape[1]),
                 dtype=self.logical_topk_indices.dtype,
@@ -363,7 +371,7 @@ class SparseMLAIndexGroupBuilder:
                     dtype=torch.int32,
                     device=self.logical_topk_indices.device,
                 ),
-                side_stream=new_unpooled_stream(self.logical_topk_indices.device),
+                side_stream=side_stream,
                 logical_topk_ready=torch.Event(),
                 physical_topk_ready=torch.Event(),
                 has_indexer=is_index_producing_layer,

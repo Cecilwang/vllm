@@ -846,6 +846,7 @@ _CUDA_STREAM_NON_BLOCKING = 0x01
 
 def new_unpooled_stream(
     device: torch.device | str | int | None = None,
+    priority: int | None = None,
 ) -> torch.Stream:
     """Create a stream that no other `torch.Stream()` call can return.
 
@@ -856,6 +857,10 @@ def new_unpooled_stream(
     streams then runs in submission order, and CUDA graph capture records that
     order as a dependency. On NVIDIA GPUs this creates the stream outside the
     pool; other platforms get `torch.Stream(device=device)`.
+
+    `priority` (lower is higher, see `cuda_stream_priority_range`) creates
+    the stream with `cudaStreamCreateWithPriority`; None keeps the default
+    priority.
     """
     from vllm.platforms import current_platform
 
@@ -864,7 +869,9 @@ def new_unpooled_stream(
     elif not isinstance(device, torch.device):
         device = torch.device(device)
     if not current_platform.is_cuda() or device.type != "cuda":
-        return torch.Stream(device=device)
+        if priority is None:
+            return torch.Stream(device=device)
+        return torch.Stream(device=device, priority=priority)
 
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
@@ -874,8 +881,30 @@ def new_unpooled_stream(
         else device.index
     )
     with torch.accelerator.device_index(index):
-        handle = CudaRTLibrary().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
+        if priority is None:
+            handle = CudaRTLibrary().cudaStreamCreateWithFlags(
+                _CUDA_STREAM_NON_BLOCKING
+            )
+        else:
+            handle = CudaRTLibrary().cudaStreamCreateWithPriority(
+                _CUDA_STREAM_NON_BLOCKING, priority
+            )
     return torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
+
+
+def cuda_stream_priority_range(device: torch.device) -> tuple[int, int]:
+    """(least, greatest) stream priority of a CUDA device, from
+    `cudaDeviceGetStreamPriorityRange`. The least is the default priority;
+    the greatest is the numerically lowest."""
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    index = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    with torch.accelerator.device_index(index):
+        return CudaRTLibrary().cudaDeviceGetStreamPriorityRange()
 
 
 # Global auxiliary stream for running operations in background streams.

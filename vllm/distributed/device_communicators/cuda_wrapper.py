@@ -183,6 +183,38 @@ class CudaRTLibrary:
         assert stream.value is not None
         return stream.value
 
+    def cudaStreamCreateWithPriority(self, flags: int, priority: int) -> int:
+        """Create a stream with a priority on the current device; returns its
+        raw handle. Lower numbers are higher priorities; CUDA clamps values
+        outside `cudaDeviceGetStreamPriorityRange`. Resolved on use, like
+        `cudaStreamCreateWithFlags`."""
+        create = self.lib.cudaStreamCreateWithPriority
+        create.restype = cudaError_t
+        create.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint,
+            ctypes.c_int,
+        ]
+        stream = ctypes.c_void_p()
+        self.CUDART_CHECK(create(ctypes.byref(stream), flags, priority))
+        assert stream.value is not None
+        return stream.value
+
+    def cudaDeviceGetStreamPriorityRange(self) -> tuple[int, int]:
+        """(least, greatest) stream priority of the current device: the
+        default priority is the least one; the greatest is the numerically
+        lowest. Resolved on use, like `cudaStreamCreateWithFlags`."""
+        get_range = self.lib.cudaDeviceGetStreamPriorityRange
+        get_range.restype = cudaError_t
+        get_range.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        least = ctypes.c_int()
+        greatest = ctypes.c_int()
+        self.CUDART_CHECK(get_range(ctypes.byref(least), ctypes.byref(greatest)))
+        return least.value, greatest.value
+
     def cudaDeviceSynchronize(self) -> None:
         self.CUDART_CHECK(self.funcs["cudaDeviceSynchronize"]())
 
