@@ -65,6 +65,12 @@ class HiSparseKVConnectorStats(KVConnectorStats):
         self.data.setdefault("prefetch_resident_rows", []).append(resident)
         self.data["host_to_device_bytes"].append(host_to_device_bytes)
 
+    def record_prefetch_diagnostics(self, values: dict[str, int]) -> None:
+        """Prefetch recall counters (`prefetch_diag_*` fields, see
+        `accumulate_prefetch_diagnostics`); present only with `:diag`."""
+        for name, value in values.items():
+            self.data.setdefault(name, []).append(value)
+
     def record_host_usage(self, usage: float, pending_page_transfers: int) -> None:
         self.data["host_cache_usage_perc"].append(usage)
         self.data["pending_page_transfers"].append(pending_page_transfers)
@@ -103,6 +109,10 @@ class HiSparseKVConnectorStats(KVConnectorStats):
             reduced["HiSparse prefetch resident rows"] = sum(
                 self.data.get("prefetch_resident_rows", [])
             )
+        for name, values in self.data.items():
+            if name.startswith("prefetch_diag_"):
+                label = name.removeprefix("prefetch_").replace("_", " ")
+                reduced[f"HiSparse {label}"] = sum(values)
         return reduced
 
     def is_empty(self) -> bool:
