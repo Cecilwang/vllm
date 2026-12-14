@@ -119,6 +119,9 @@ class _Target:
     source_stream: torch.Stream | None
     # Recorded after the predictor; the target's copy stream waits for it.
     ready_event: torch.Event
+    # Recorded on the target's copy stream right after its prefetch gathers:
+    # from there its scratch set and snapshot buffer are free again.
+    done_event: torch.Event
     # `:early`: the scratch set (targets alternate between two), and the
     # source's top-k point on the compute stream, where the predictor forks.
     slot: int = 0
@@ -314,9 +317,9 @@ class DeepseekV32HiSparsePrefetch:
         # compute-stream tensors that the predictor reads, kept until the
         # compute stream waits for that event.
         self._early_joins: dict[int, tuple[torch.Event, tuple[torch.Tensor, ...]]] = {}
-        # `:early`: the copy stream of this forward's last prefetch per
-        # scratch set.
-        self._slot_streams: list[torch.Stream | None] = [None, None]
+        # Per scratch set, the `done_event` of this forward's last prefetch
+        # from it.
+        self._slot_done: list[torch.Event | None] = [None, None]
         # Predictions of this forward, for the counters of their selectors.
         self._predicted: dict[int, PredictedRows] = {}
         self.num_topk = num_topk
@@ -484,6 +487,7 @@ class DeepseekV32HiSparsePrefetch:
                     ),
                     source_stream=source_stream,
                     ready_event=torch.Event(),
+                    done_event=torch.Event(),
                     slot=len(targets) % 2 if spec.early else 0,
                     fork_event=torch.Event() if spec.early else None,
                 )
@@ -557,7 +561,7 @@ class DeepseekV32HiSparsePrefetch:
         self._launched.clear()
         self._predicted.clear()
         self._early_joins.clear()
-        self._slot_streams = [None, None]
+        self._slot_done = [None, None]
 
     def before_sublayer(
         self, layer_idx: int, hidden_states: torch.Tensor, positions: torch.Tensor
@@ -788,25 +792,20 @@ class DeepseekV32HiSparsePrefetch:
         stream = compute_stream if predictor_stream is None else predictor_stream
         stream_context: AbstractContextManager[Any] = nullcontext()
         if predictor_stream is not None:
-            # `:early`, at the source selector's top-k. The prefetch two
-            # targets back used this scratch set: that target's attention has
-            # waited for its copy stream and its counters ran before this
-            # point, so this wait costs no time; it guards the scratch if
-            # that resolve did not run.
-            previous = self._slot_streams[target.slot]
-            if previous is not None:
-                compute_stream.wait_stream(previous)
+            # `:early`: fork at the source selector's top-k.
             fork_event = target.fork_event
             assert fork_event is not None
             fork_event.record(compute_stream)
             predictor_stream.wait_event(fork_event)
             stream_context = predictor_stream
-        elif self._launched:
-            # The targets share the scratch: wait for the previous target's
-            # prefetch. Its attention has waited for its own rows on that
-            # stream, but this wait also covers its followers' staged copies,
-            # queued there after them.
-            compute_stream.wait_stream(self._launched[-1])
+        # The predictor overwrites this scratch set. Wait only for the gathers
+        # of the last prefetch from it (the previous target; two targets back
+        # with `:early`), not for its group's exact and staged copies, queued
+        # after them on the same copy stream. That target's counters ran
+        # earlier on the compute stream.
+        done_event = self._slot_done[target.slot]
+        if done_event is not None:
+            stream.wait_event(done_event)
         inputs = (hidden_states, positions)
         with stream_context:
             self._mark(group.selector_idx, MARK_PREDICTOR_START)
@@ -881,11 +880,12 @@ class DeepseekV32HiSparsePrefetch:
                 ready_event=target.ready_event,
                 max_union_rows=self.max_union_rows,
             )
+        target.done_event.record(copy_stream)
+        self._slot_done[target.slot] = target.done_event
         if self.markers is not None:
             with copy_stream:
                 self._mark(group.selector_idx, MARK_PREFETCH_END)
         self._launched.append(copy_stream)
-        self._slot_streams[target.slot] = copy_stream
         if target.source_stream is not None and self.spec.wait_source:
             self._launched.append(target.source_stream)
         if self.spec.diagnostics and group.selector_idx in self.counted:
