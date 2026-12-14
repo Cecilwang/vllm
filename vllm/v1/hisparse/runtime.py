@@ -658,15 +658,26 @@ class HiSparseIndexGroup:
         # Predictive prefetch counters (hits, misses), only when it is enabled.
         self.prefetch_stats: torch.Tensor | None = None
         self.prefetch_stats_host: torch.Tensor | None = None
+        # Prefetch recall counters (see accumulate_prefetch_diagnostics).
+        self.prefetch_diag: torch.Tensor | None = None
+        self.prefetch_diag_host: torch.Tensor | None = None
 
-    def enable_prefetch_stats(self) -> None:
-        if self.prefetch_stats is not None:
-            return
-        stats_dtype = self.swap_stats.dtype
-        self.prefetch_stats = torch.zeros_like(self.swap_stats)
-        self.prefetch_stats_host = torch.empty(
-            2, dtype=stats_dtype, device="cpu", pin_memory=True
-        )
+    def enable_prefetch_stats(self, diagnostics: bool = False) -> None:
+        if self.prefetch_stats is None:
+            self.prefetch_stats = torch.zeros_like(self.swap_stats)
+            self.prefetch_stats_host = torch.empty(
+                2, dtype=self.swap_stats.dtype, device="cpu", pin_memory=True
+            )
+        if diagnostics and self.prefetch_diag is None:
+            from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
+
+            num_fields = len(PREFETCH_DIAG_FIELDS)
+            self.prefetch_diag = torch.zeros(
+                num_fields, dtype=torch.int64, device=self.swap_stats.device
+            )
+            self.prefetch_diag_host = torch.empty(
+                num_fields, dtype=torch.int64, device="cpu", pin_memory=True
+            )
 
 
 class HiSparseRuntime:
@@ -865,6 +876,8 @@ class HiSparseRuntime:
         group.swap_stats.zero_()
         if group.prefetch_stats is not None:
             group.prefetch_stats.zero_()
+        if group.prefetch_diag is not None:
+            group.prefetch_diag.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
     def invalidate_sorted_slots(
@@ -1100,15 +1113,20 @@ class HiSparseRuntime:
         block_size: int,
         scratch: HiSparsePrefetchScratch,
         ready_event: torch.Event,
+        max_union_rows: int,
+        num_valid_rows: torch.Tensor | None = None,
     ) -> None:
         """Make predicted rows resident before this layer resolves its top-k.
 
-        `predicted_indices` holds one row of request-relative positions per
-        request; `request_ids[i]` is row i's batch row. The resolver runs like
-        a follower's swap on this group's copy stream, after `ready_event`,
-        but writes its plan into `scratch`: the layer's own resolve later on
-        the same stream finds these rows as hits and copies only the rest.
-        Rows only change residency, never the attention inputs.
+        `predicted_indices` holds rows of request-relative positions;
+        `request_ids[i]` is row i's batch row, and a request's rows are
+        contiguous, as in the layer's own resolve. `max_union_rows` must bound
+        one request's positions (rows x width), so that the resolver never
+        traps. The resolver runs like a follower's swap on this group's copy
+        stream, after `ready_event`, but writes its plan into `scratch`: the
+        layer's own resolve later on the same stream finds these rows as hits
+        and copies only the rest. Rows only change residency, never the
+        attention inputs.
         """
         assert self.is_group_leader and not self.index_group.followers
         num_rows, width = predicted_indices.shape
@@ -1121,11 +1139,10 @@ class HiSparseRuntime:
         swap_host_physical_rows = scratch.swap_host_physical_rows[:num_rows]
         swap_device_physical_rows = scratch.swap_device_physical_rows[:num_rows]
         swap_counts = scratch.swap_counts[:num_rows]
-        assert hot_rows.shape[1] == width and width <= self.hot_buffer_stride
+        assert hot_rows.shape[1] == width
+        assert width <= max_union_rows <= self.hot_buffer_stride
         group.copy_stream.wait_event(ready_event)
         with group.copy_stream:
-            # One row per request: the union is at most `width` rows, so it
-            # never exceeds the bound passed here and never traps.
             self.cache_ops.hisparse_resolve_residency(
                 self.host_cache,
                 hot.cache,
@@ -1136,7 +1153,7 @@ class HiSparseRuntime:
                 group.lru_slots,
                 request_state_indices,
                 self.hot_buffer_stride,
-                width,
+                max_union_rows,
                 group.prefetch_stats,
                 None,
                 hot.attention_block_stride,
@@ -1149,7 +1166,7 @@ class HiSparseRuntime:
                 swap_counts,
                 device_handle.block_table,
                 device_handle.view.block_size if device_handle.view is not None else 0,
-                None,
+                num_valid_rows,
             )
             self.cache_ops.hisparse_gather_compact(
                 self.host_cache,

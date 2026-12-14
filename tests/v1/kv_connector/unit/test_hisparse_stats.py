@@ -79,6 +79,23 @@ def test_prefetch_snapshot_reduce_and_aggregate():
     assert reduced["HiSparse host-to-device bytes"] == 128
 
 
+def test_prefetch_diagnostics_reduce():
+    from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
+
+    stats = HiSparseKVConnectorStats()
+    stats.record_prefetch_diagnostics(dict(zip(PREFETCH_DIAG_FIELDS, range(1, 6))))
+    other = HiSparseKVConnectorStats()
+    other.record_prefetch_diagnostics(dict(zip(PREFETCH_DIAG_FIELDS, range(10, 15))))
+    stats.aggregate(other)
+
+    reduced = stats.reduce()
+    assert reduced["HiSparse diag exact first rows"] == 11
+    assert reduced["HiSparse diag predicted first rows"] == 13
+    assert reduced["HiSparse diag exact misses"] == 15
+    assert reduced["HiSparse diag predicted misses"] == 17
+    assert reduced["HiSparse diag first row misses"] == 19
+
+
 def test_aggregate_skips_empty_stats():
     stats = HiSparseKVConnectorStats()
     stats.record_snapshot(hits=2, misses=1, host_to_device_bytes=16)

@@ -791,16 +791,18 @@ def predict_kpool_decode_topk(
     num_pools: int,
     topk: SparseIndexerTopk,
     logits_dtype: torch.dtype,
-) -> int:
+    first_row_only: bool = True,
+) -> tuple[int, int]:
     """Predict a decode top-k from another query without touching any cache.
 
     Scores `q_fp8` and `weights` (one row per decode token, from the indexer
     query path on another hidden state) against the kpool index K cache with
     the real decode path's logits kernel and metadata. Keeps the top
-    `num_pools` pools of each request's first decode row and expands them,
-    with the request's incomplete tail pool, into `out[:num_requests]` as
-    request-relative token positions. Writes nothing else; returns the number
-    of requests. The caller ensures a pure, uniform (unpadded) decode step.
+    `num_pools` pools of each request's first decode row (or of every decode
+    row) and expands them, with the row's incomplete tail pool, into `out` as
+    request-relative token positions: one row per request, or the real
+    path's rows. Writes nothing else. Returns (requests, decode rows per
+    request). The caller ensures a pure, uniform (unpadded) decode step.
     """
     decode = metadata.decode
     assert decode is not None and not decode.requires_padding
@@ -828,6 +830,15 @@ def predict_kpool_decode_topk(
         ),
         seq_lens.view(-1),
     )
+    if not first_row_only:
+        pool_topk = torch.empty(
+            (num_rows, num_pools), dtype=torch.int32, device=logits.device
+        )
+        topk(logits, seq_lens, next_n, pool_topk, num_pools, metadata.max_seq_len)
+        kpool_ops.expand_pools_and_append_tail(
+            pool_topk, positions[:num_rows], index_kpool, seq_offset=1, out=out
+        )
+        return num_requests, next_n
     # Keep the real logits' row stride: the top-k kernels size their work by it.
     first_rows = logits.unflatten(0, (num_requests, next_n))[:, 0]
     first_logits = torch.empty_strided(
@@ -851,7 +862,7 @@ def predict_kpool_decode_topk(
         seq_offset=1,
         out=out,
     )
-    return num_requests
+    return num_requests, next_n
 
 
 @CustomOp.register("sparse_attn_indexer_kpool")
