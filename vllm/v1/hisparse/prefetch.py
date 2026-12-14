@@ -43,9 +43,10 @@ prefill, mixed, padded (non-uniform) and piecewise-graph batches.
 
 Enable
 ------
-`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early]`
-(e.g. `A4:2.0`, `A4:2.0:union`, `S4:2.0`, `A4:1.25:all:early`) or
-`off:diag`. The model logs the mode and the layers once.
+`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early[:ordered|:ordered_exact]]`
+(e.g. `A4:2.0`, `A4:2.0:union`, `S4:2.0`, `A4:1.25:all:early`,
+`A4:1.25:all:early:ordered`) or `off:diag`. The model logs the mode and the
+layers once.
 
 - `S<d>` (DeepSeek-V3.2 family only) predicts from
   `input_layernorm_l(A_{l-d} / w_{l-d})`: layer l's norm of the residual
@@ -67,6 +68,13 @@ Enable
   takes the per-row top-k, so ties can resolve differently). Not with
   `:wait` (the source's exact copies are not queued yet at that point) or
   `A0`.
+- `:ordered` (only with `:early`) puts the HiSparse copies in one order by
+  layer: a target's prefetch resolve and gathers start only after all copies
+  of its source's index group in this forward (the source selector's exact
+  resolve and gathers and its followers' staged gathers), and the target's
+  own exact copies follow its prefetch. `:ordered_exact` waits only for the
+  source selector's own exact gathers. The predictor timing, the
+  predictions and the counters do not change.
 
 - `A0:<multiple>` is a validation mode: each target predicts from its own
   attention input, just before its own sublayer. At `A0:1.0:all` the
@@ -146,7 +154,9 @@ logger = init_logger(__name__)
 
 _DISTANCE_PATTERN = re.compile(r"^([AaSs])(\d+)$")
 _MULTIPLE_PATTERN = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)$")
-_FLAGS = frozenset({"all", "diag", "nomark", "wait", "union", "early"})
+_FLAGS = frozenset(
+    {"all", "diag", "nomark", "wait", "union", "early", "ordered", "ordered_exact"}
+)
 
 # Per-layer counters in HiSparseRuntime.prefetch_diag, in order. Rows are
 # host-backed KV rows (device pages excluded), counted once per request and
@@ -190,6 +200,10 @@ class HiSparsePrefetchSpec:
     union_rows: bool = False
     # Predict right after the source selector's top-k, on a predictor stream.
     early: bool = False
+    # `:early` only: start a prefetch after all copies of the source's index
+    # group, or only after the source selector's own exact gathers.
+    ordered: bool = False
+    ordered_exact: bool = False
 
     @property
     def name(self) -> str:
@@ -206,9 +220,8 @@ class HiSparsePrefetchSpec:
 
 
 def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | None:
-    """Parse
-    `A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early]` or
-    `off[:diag]`.
+    """Parse `A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark]` followed by
+    `[:wait|:early[:ordered|:ordered_exact]]`, or `off[:diag]`.
 
     None, an empty value and a plain `off` disable everything.
     """
@@ -230,8 +243,9 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
     if distance is None or multiple is None or not flags <= _FLAGS:
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: expected "
-            "'A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early]'"
-            " or 'off:diag', e.g. 'A4:2.0' or 'A4:1.25:all:early'."
+            "'A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark]"
+            "[:wait|:early[:ordered|:ordered_exact]]' or 'off:diag', e.g. "
+            "'A4:2.0' or 'A4:1.25:all:early:ordered'."
         )
     if float(multiple.group(1)) <= 0:
         raise ValueError(f"VLLM_HISPARSE_PREFETCH={value!r}: need multiple > 0.")
@@ -243,6 +257,16 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: ':early' and ':wait' exclude "
             "each other: at the source's top-k its own copies are not queued yet."
+        )
+    if {"ordered", "ordered_exact"} <= flags:
+        raise ValueError(
+            f"VLLM_HISPARSE_PREFETCH={value!r}: ':ordered' and ':ordered_exact' "
+            "exclude each other."
+        )
+    if flags & {"ordered", "ordered_exact"} and "early" not in flags:
+        raise ValueError(
+            f"VLLM_HISPARSE_PREFETCH={value!r}: ':ordered' and ':ordered_exact' "
+            "need ':early'."
         )
     if "early" in flags and int(distance.group(2)) == 0:
         raise ValueError(
@@ -262,6 +286,8 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
         wait_source="wait" in flags,
         union_rows="union" in flags,
         early="early" in flags,
+        ordered="ordered" in flags,
+        ordered_exact="ordered_exact" in flags,
     )
 
 

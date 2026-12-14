@@ -15,7 +15,9 @@ gathers into the hot buffer of every layer of the group.
 With `:early` the source selector's attention calls the predictor right after
 its exact top-k (`DeepseekV32Attention.hisparse_topk_hook`), and the predictor
 runs on a predictor stream; the compute stream joins it just before the
-target's attention sublayer.
+target's attention sublayer. With `:ordered`/`:ordered_exact` the target's
+copies are queued later, in after_sublayer(source), behind the source group's
+copies (an event on that group's copy stream).
 """
 
 from __future__ import annotations
@@ -126,6 +128,10 @@ class _Target:
     # source's top-k point on the compute stream, where the predictor forks.
     slot: int = 0
     fork_event: torch.Event | None = None
+    # The source's index group if the source is a selector, and for
+    # `:ordered` the event after its copies in this forward.
+    source_group: _Group | None = None
+    order_event: torch.Event | None = None
 
 
 _PREDICTOR_STREAMS: dict[torch.device, torch.Stream] = {}
@@ -320,6 +326,11 @@ class DeepseekV32HiSparsePrefetch:
         # Per scratch set, the `done_event` of this forward's last prefetch
         # from it.
         self._slot_done: list[torch.Event | None] = [None, None]
+        # `:ordered`: the copies of the predicted target, queued in
+        # after_sublayer(source).
+        self._deferred_copies: (
+            tuple[_Target, Any, int, int, HiSparsePrefetchScratch] | None
+        ) = None
         # Predictions of this forward, for the counters of their selectors.
         self._predicted: dict[int, PredictedRows] = {}
         self.num_topk = num_topk
@@ -406,7 +417,11 @@ class DeepseekV32HiSparsePrefetch:
             "on a predictor stream right after the source selector's top-k"
             if spec.early
             else "on the compute stream after the source's attention",
-            "after the source's exact copies"
+            "after the predictor and all copies of the source's index group"
+            if spec.ordered
+            else "after the predictor and the source selector's exact copies"
+            if spec.ordered_exact
+            else "after the source's exact copies"
             if spec.wait_source
             else "right after the predictor",
             tuple(t.group.selector_idx for t in targets),
@@ -490,6 +505,8 @@ class DeepseekV32HiSparsePrefetch:
                     done_event=torch.Event(),
                     slot=len(targets) % 2 if spec.early else 0,
                     fork_event=torch.Event() if spec.early else None,
+                    source_group=groups.get(source),
+                    order_event=torch.Event() if spec.ordered else None,
                 )
             )
         if spec.predict and not targets:
@@ -562,6 +579,7 @@ class DeepseekV32HiSparsePrefetch:
         self._predicted.clear()
         self._early_joins.clear()
         self._slot_done = [None, None]
+        self._deferred_copies = None
 
     def before_sublayer(
         self, layer_idx: int, hidden_states: torch.Tensor, positions: torch.Tensor
@@ -597,6 +615,12 @@ class DeepseekV32HiSparsePrefetch:
         group = self.counted.get(layer_idx)
         if group is not None:
             self._count(group, self._predicted.pop(layer_idx, None))
+        deferred = self._deferred_copies
+        if deferred is not None and deferred[0].source_idx == layer_idx:
+            self._deferred_copies = None
+            self._launch_copies(
+                *deferred, order_event=self._source_copies_event(deferred[0])
+            )
         pending = self._pending
         if pending is None or pending[0].source_idx != layer_idx:
             return
@@ -616,6 +640,7 @@ class DeepseekV32HiSparsePrefetch:
         """
         self._pending = None
         self._predicted.clear()
+        self._deferred_copies = None
         compute_stream = torch.accelerator.current_stream()
         for event, _ in self._early_joins.values():
             compute_stream.wait_event(event)
@@ -743,8 +768,6 @@ class DeepseekV32HiSparsePrefetch:
         self, target: _Target, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> None:
         group = target.group
-        cache = group.leader
-        runtime = cache.runtime
         mla_metadata = self._decode_metadata(group)
         if mla_metadata is None:
             return
@@ -840,8 +863,53 @@ class DeepseekV32HiSparsePrefetch:
             # The target's attention waits for the predictor (before_sublayer)
             # and the compute stream keeps the inputs allocated until then.
             self._early_joins[group.selector_idx] = (target.ready_event, inputs)
+        launch = (target, mla_metadata, num_tokens, num_requests, scratch)
+        if self.spec.ordered or self.spec.ordered_exact:
+            # The copies wait for the source group's copies, which the
+            # source's attention has not queued yet: queue them in
+            # after_sublayer(source).
+            self._deferred_copies = launch
+            return
+        self._launch_copies(*launch, order_event=None)
+
+    def _source_copies_event(self, target: _Target) -> torch.Event | None:
+        """`:ordered`/`:ordered_exact`: the event on the source group's copy
+        stream that the target's prefetch waits for. Call it in
+        after_sublayer(source): the source's attention has queued its group's
+        copies (`_resolve_and_stage_group`) by then."""
+        source = target.source_group
+        assert source is not None
+        runtime = source.leader.runtime
+        if self.spec.ordered_exact:
+            # After the source selector's own exact resolve and gather.
+            return runtime.layer_ready_event
+        event = target.order_event
+        assert event is not None
+        # After all that stream holds in this forward: the source selector's
+        # exact resolve and gather and its followers' staged gathers.
+        event.record(runtime.index_group.copy_stream)
+        return event
+
+    def _launch_copies(
+        self,
+        target: _Target,
+        mla_metadata: Any,
+        num_tokens: int,
+        num_requests: int,
+        scratch: HiSparsePrefetchScratch,
+        *,
+        order_event: torch.Event | None,
+    ) -> None:
+        """Queue the prefetch on the target group's copy stream, after the
+        predictor and, if given, after `order_event`."""
+        group = target.group
+        cache = group.leader
+        runtime = cache.runtime
+        predicted = scratch.predicted
         copy_stream = runtime.index_group.copy_stream
         copy_stream.wait_event(target.ready_event)
+        if order_event is not None:
+            copy_stream.wait_event(order_event)
         if self.spec.wait_source and target.source_stream is not None:
             copy_stream.wait_stream(target.source_stream)
         resident = None
