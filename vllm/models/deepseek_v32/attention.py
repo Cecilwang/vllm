@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -239,6 +240,9 @@ class DeepseekV32Attention(MLAAttention):
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
+        # Called right after this layer's top-k is ready, before its own
+        # HiSparse copies and attention (HiSparse prefetch `:early`).
+        self.hisparse_topk_hook: Callable[[], None] | None = None
 
         self.skip_topk = False
         enable_short_prefill_scoring_skip = (
@@ -612,6 +616,8 @@ class DeepseekV32Attention(MLAAttention):
                 logits_dtype=self.indexer.indexer_op.logits_dtype,
             )
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+        if self.hisparse_topk_hook is not None:
+            self.hisparse_topk_hook()
 
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
             layer_name

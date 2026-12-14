@@ -199,8 +199,8 @@ class Glm5NextHiSparsePrefetch:
             return None
         parallel_config = vllm_config.parallel_config
         reason = None
-        if spec.renorm or spec.union_rows:
-            reason = "S<d> and :union are only for the DeepSeek-V3.2 family"
+        if spec.renorm or spec.union_rows or spec.early:
+            reason = "S<d>, :union and :early are only for the DeepSeek-V3.2 family"
         elif vllm_config.attention_config.hisparse_config is None:
             reason = "HiSparse is off"
         elif not current_platform.is_cuda():
