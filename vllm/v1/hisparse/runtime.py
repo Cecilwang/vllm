@@ -751,6 +751,12 @@ class HiSparseRuntime:
     def host_cache(self) -> torch.Tensor:
         return self._host_cache
 
+    @property
+    def layer_ready_event(self) -> torch.Event | None:
+        """Recorded on the group's copy stream after this layer's last swap
+        (resolve and gather); the layer's attention waits for it."""
+        return self._layer_ready_event
+
     def _reset_binding_state(self) -> None:
         self.cache_ops: Any = None
         self.host_pool: HiSparseHostPool | None = None
