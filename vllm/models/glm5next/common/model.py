@@ -105,6 +105,7 @@ from vllm.utils.math_utils import cdiv, round_up
 
 from ..nvidia.specialized_decode.runtime import specialized_decode_config
 from .attention import Glm5NextMLAAttention
+from .hisparse_prefetch import Glm5NextHiSparsePrefetch
 from .kda import Glm5NextLinearAttention
 from .multimodal import (
     Glm5NextProcessingInfo,
@@ -489,6 +490,8 @@ class Glm5NextDecoderLayer(nn.Module):
         is_kda_layer = not is_mtp_layer and _is_kda_layer(config, layer_idx)
         self.layer_kind = "kda" if is_kda_layer else "mla"
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        # Set by Glm5NextModel when VLLM_HISPARSE_PREFETCH is on.
+        self.hisparse_prefetch: Glm5NextHiSparsePrefetch | None = None
 
         if is_kda_layer:
             self.self_attn = Glm5NextLinearAttention(
@@ -703,10 +706,15 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
 
+            prefetch = self.hisparse_prefetch
+            if prefetch is not None:
+                prefetch.before_sublayer(self.layer_idx, hidden_states, positions)
             attn_output = self.self_attn(
                 hidden_states=hidden_states,
                 positions=positions,
             )
+            if prefetch is not None:
+                prefetch.after_sublayer(self.layer_idx)
             hidden_states, residual = self.post_attention_layernorm(
                 attn_output, residual=residual
             )
@@ -756,10 +764,15 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.is_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
 
+        prefetch = self.hisparse_prefetch
+        if prefetch is not None:
+            prefetch.before_sublayer(self.layer_idx, x, positions)
         x = self.self_attn(
             hidden_states=x,
             positions=positions,
         )
+        if prefetch is not None:
+            prefetch.after_sublayer(self.layer_idx)
 
         if self.is_sequence_parallel:
             x = sp_reduce_scatter(x)
@@ -935,6 +948,23 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        # HiSparse sizes its top-k rows by this buffer's width.
+        self.hisparse_prefetch = (
+            Glm5NextHiSparsePrefetch.create(
+                vllm_config,
+                config,
+                self.layers,
+                self.start_layer,
+                self.end_layer,
+                topk_indices_buffer.shape[1],
+            )
+            if topk_indices_buffer is not None
+            else None
+        )
+        if self.hisparse_prefetch is not None:
+            for layer in self._active_layers:
+                if isinstance(layer, Glm5NextDecoderLayer):
+                    layer.hisparse_prefetch = self.hisparse_prefetch
         self.fused_shared_expert_layers = get_fused_shared_expert_layers(
             self,
             Glm5NextMoE,
@@ -1008,6 +1038,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             hidden_states = sp_shard(hidden_states)
 
         aux_hidden_states: list[torch.Tensor] = []
+        prefetch = self.hisparse_prefetch
+        if prefetch is not None:
+            prefetch.begin_forward()
         for idx, layer in enumerate(self._active_layers, start=self.start_layer):
             if idx in self.aux_hidden_state_layers:
                 aux_hidden_state = self._aux_hidden_state(
@@ -1019,6 +1052,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             hidden_states, residual, post, comb = layer(
                 positions, hidden_states, residual, post, comb
             )
+        if prefetch is not None:
+            prefetch.finish_forward()
 
         if not get_pp_group().is_last_rank:
             # PP is gated off for GLM-5.3-Flash (no make_empty_intermediate_tensors),

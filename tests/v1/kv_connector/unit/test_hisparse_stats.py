@@ -63,6 +63,22 @@ def test_aggregate_extends_snapshot_deltas():
     assert first.data["host_to_device_bytes"] == [48, 16]
 
 
+def test_prefetch_snapshot_reduce_and_aggregate():
+    stats = HiSparseKVConnectorStats()
+    stats.record_snapshot(hits=7, misses=3, host_to_device_bytes=48)
+    assert "HiSparse prefetch copied rows" not in stats.reduce()
+
+    prefetched = HiSparseKVConnectorStats()
+    prefetched.record_prefetch_snapshot(copied=5, resident=2, host_to_device_bytes=80)
+    stats.aggregate(prefetched)
+
+    reduced = stats.reduce()
+    assert reduced["HiSparse hot-buffer misses"] == 3
+    assert reduced["HiSparse prefetch copied rows"] == 5
+    assert reduced["HiSparse prefetch resident rows"] == 2
+    assert reduced["HiSparse host-to-device bytes"] == 128
+
+
 def test_aggregate_skips_empty_stats():
     stats = HiSparseKVConnectorStats()
     stats.record_snapshot(hits=2, misses=1, host_to_device_bytes=16)
