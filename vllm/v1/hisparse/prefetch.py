@@ -43,7 +43,7 @@ prefill, mixed, padded (non-uniform) and piecewise-graph batches.
 
 Enable
 ------
-`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all|:union][:diag][:nomark][:wait|:early[:ordered|:ordered_exact]]`
+`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>][:wait|:early[:ordered|:ordered_exact]]`
 (e.g. `A4:2.0`, `A4:2.0:union`, `S4:2.0`, `A4:1.25:all:early`,
 `A4:1.25:all:early:ordered`) or `off:diag`. The model logs the mode and the
 layers once.
@@ -75,6 +75,11 @@ layers once.
   own exact copies follow its prefetch. `:ordered_exact` waits only for the
   source selector's own exact gathers. The predictor timing, the
   predictions and the counters do not change.
+- `:pgrows<r>` (r = 1, 2, 4 or 8) splits each prefetch gather into launches
+  of at most r rows of the swap plan, run one after the other on the copy
+  stream, so that one launch takes fewer SMs (`hisparse_gather_compact`
+  uses min(rows, 64) x min(8, max(1, 64 / rows)) blocks of 512 threads).
+  The exact gathers do not change, and the copied rows are the same.
 
 - `A0:<multiple>` is a validation mode: each target predicts from its own
   attention input, just before its own sublayer. At `A0:1.0:all` the
@@ -98,6 +103,11 @@ layers once.
   grid y the phase: 1/2 predictor start/end (compute stream; predictor
   stream with `:early`), 3/4 counters start/end (compute stream), 5/6
   prefetch resolve+gather start/end (the layer's copy stream).
+
+`VLLM_HISPARSE_STREAM_PRIO=copy=high,pred=low` (either part alone, also
+with the prefetch off) creates the index groups' copy streams and the
+`:early` predictor stream with CUDA stream priorities (see
+`parse_hisparse_stream_priorities` in `vllm/v1/hisparse/runtime.py`).
 
 Counters: the HiSparse connector stats add "prefetch copied rows" and
 "prefetch resident rows"; "hot-buffer misses" are the exact rows that the
@@ -154,6 +164,8 @@ logger = init_logger(__name__)
 
 _DISTANCE_PATTERN = re.compile(r"^([AaSs])(\d+)$")
 _MULTIPLE_PATTERN = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)$")
+_GATHER_ROWS_PATTERN = re.compile(r"^pgrows(\d+)$")
+_GATHER_ROWS = (1, 2, 4, 8)
 _FLAGS = frozenset(
     {"all", "diag", "nomark", "wait", "union", "early", "ordered", "ordered_exact"}
 )
@@ -204,6 +216,8 @@ class HiSparsePrefetchSpec:
     # group, or only after the source selector's own exact gathers.
     ordered: bool = False
     ordered_exact: bool = False
+    # `:pgrows<r>`: rows of the swap plan per prefetch gather launch.
+    gather_rows: int | None = None
 
     @property
     def name(self) -> str:
@@ -220,8 +234,8 @@ class HiSparsePrefetchSpec:
 
 
 def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | None:
-    """Parse `A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark]` followed by
-    `[:wait|:early[:ordered|:ordered_exact]]`, or `off[:diag]`.
+    """Parse `A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>]`
+    followed by `[:wait|:early[:ordered|:ordered_exact]]`, or `off[:diag]`.
 
     None, an empty value and a plain `off` disable everything.
     """
@@ -240,12 +254,23 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
     distance = _DISTANCE_PATTERN.match(parts[0])
     multiple = _MULTIPLE_PATTERN.match(parts[1]) if len(parts) > 1 else None
     flags = {part.lower() for part in parts[2:]}
+    gather_rows = [
+        int(match.group(1))
+        for match in map(_GATHER_ROWS_PATTERN.match, flags)
+        if match is not None
+    ]
+    flags = {flag for flag in flags if _GATHER_ROWS_PATTERN.match(flag) is None}
+    if len(gather_rows) > 1 or not set(gather_rows) <= set(_GATHER_ROWS):
+        raise ValueError(
+            f"VLLM_HISPARSE_PREFETCH={value!r}: at most one ':pgrows<r>', with "
+            f"r in {_GATHER_ROWS}."
+        )
     if distance is None or multiple is None or not flags <= _FLAGS:
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: expected "
-            "'A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark]"
+            "'A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>]"
             "[:wait|:early[:ordered|:ordered_exact]]' or 'off:diag', e.g. "
-            "'A4:2.0' or 'A4:1.25:all:early:ordered'."
+            "'A4:2.0' or 'A4:1.25:all:early:pgrows2'."
         )
     if float(multiple.group(1)) <= 0:
         raise ValueError(f"VLLM_HISPARSE_PREFETCH={value!r}: need multiple > 0.")
@@ -288,6 +313,7 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
         early="early" in flags,
         ordered="ordered" in flags,
         ordered_exact="ordered_exact" in flags,
+        gather_rows=gather_rows[0] if gather_rows else None,
     )
 
 

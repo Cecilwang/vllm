@@ -43,7 +43,6 @@ from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import fp8_fp4_paged_mqa_logits, mqa_logits_mx_inputs
-from vllm.utils.torch_utils import new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.ops.common import pack_seq_triton
@@ -65,7 +64,10 @@ from vllm.v1.hisparse.prefetch import (
     set_active_hisparse_prefetch,
     snapshot_resident_rows,
 )
-from vllm.v1.hisparse.runtime import is_hisparse_group_prefetch_batch
+from vllm.v1.hisparse.runtime import (
+    is_hisparse_group_prefetch_batch,
+    new_hisparse_stream,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
@@ -139,10 +141,11 @@ _PREDICTOR_STREAMS: dict[torch.device, torch.Stream] = {}
 
 def _predictor_stream(device: torch.device) -> torch.Stream:
     """The `:early` predictor stream of `device`, created once. Never a pool
-    stream: a pool stream can be the compute stream or another side stream."""
+    stream: a pool stream can be the compute stream or another side stream.
+    `VLLM_HISPARSE_STREAM_PRIO=pred=...` sets its priority."""
     stream = _PREDICTOR_STREAMS.get(device)
     if stream is None:
-        stream = _PREDICTOR_STREAMS[device] = new_unpooled_stream(device)
+        stream = _PREDICTOR_STREAMS[device] = new_hisparse_stream("pred", device)
     return stream
 
 
@@ -403,9 +406,10 @@ class DeepseekV32HiSparsePrefetch:
                 self._add_counted(group)
         logger.info_once(
             "HiSparse prefetch %s: %s, %d top-k entries per predicted row, "
-            "predicting %s %s, prefetching %s; target selectors %s from "
-            "source layers %s (each prefetch fills its selector's index "
-            "group); counters on for selectors %s, trace markers %s.",
+            "predicting %s %s, prefetching %s with gather launches of %s "
+            "swap-plan rows; target selectors %s from source layers %s (each "
+            "prefetch fills its selector's index group); counters on for "
+            "selectors %s, trace markers %s.",
             "on" if spec.predict else "off",
             spec.name,
             num_topk,
@@ -424,6 +428,7 @@ class DeepseekV32HiSparsePrefetch:
             else "after the source's exact copies"
             if spec.wait_source
             else "right after the predictor",
+            "all" if spec.gather_rows is None else f"at most {spec.gather_rows}",
             tuple(t.group.selector_idx for t in targets),
             tuple(t.source_idx for t in targets),
             tuple(self.counted),
@@ -935,6 +940,7 @@ class DeepseekV32HiSparsePrefetch:
                 scratch=scratch,
                 ready_event=target.ready_event,
                 max_union_rows=self.max_union_rows,
+                gather_rows=self.spec.gather_rows,
                 num_valid_rows=mla_metadata.query_start_loc[-1:],
             )
         else:
@@ -947,6 +953,7 @@ class DeepseekV32HiSparsePrefetch:
                 scratch=scratch,
                 ready_event=target.ready_event,
                 max_union_rows=self.max_union_rows,
+                gather_rows=self.spec.gather_rows,
             )
         target.done_event.record(copy_stream)
         self._slot_done[target.slot] = target.done_event

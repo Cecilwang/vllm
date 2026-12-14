@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     VLLM_HISPARSE_PREFETCH: str | None = None
     VLLM_HISPARSE_DIAG_OUT: str | None = None
     VLLM_HISPARSE_DIAG_EVERY: int = 100
+    VLLM_HISPARSE_STREAM_PRIO: str | None = None
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1184,6 +1185,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HISPARSE_DIAG_EVERY": lambda: int(
         os.getenv("VLLM_HISPARSE_DIAG_EVERY", "100")
     ),
+    # Experimental HiSparse stream priorities, as "copy=<level>,pred=<level>"
+    # (either part alone works; <level> is high, low or a CUDA priority):
+    # the index groups' copy streams and the VLLM_HISPARSE_PREFETCH ":early"
+    # predictor stream. Unset keeps the default priority.
+    "VLLM_HISPARSE_STREAM_PRIO": lambda: os.getenv("VLLM_HISPARSE_STREAM_PRIO") or None,
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by
@@ -2648,6 +2654,8 @@ def compile_factors() -> dict[str, object]:
         # HiSparse per-layer counter file and its interval: host-side output.
         "VLLM_HISPARSE_DIAG_OUT",
         "VLLM_HISPARSE_DIAG_EVERY",
+        # HiSparse stream priorities: set when streams are created.
+        "VLLM_HISPARSE_STREAM_PRIO",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.

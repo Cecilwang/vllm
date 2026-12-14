@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import numpy as np
 import psutil
 import torch
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
@@ -21,7 +23,11 @@ from vllm.platforms import current_platform
 from vllm.utils.host_memory import host_registration_ranges
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
-from vllm.utils.torch_utils import async_tensor_h2d, new_unpooled_stream
+from vllm.utils.torch_utils import (
+    async_tensor_h2d,
+    cuda_stream_priority_range,
+    new_unpooled_stream,
+)
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
@@ -613,8 +619,89 @@ def _create_shared_topk_state(
     return _SharedTopKState(device, max_rows, top_k)
 
 
+_STREAM_PRIO_STREAMS = ("copy", "pred")
+_STREAM_PRIO_LEVELS = ("high", "low")
+
+
+def parse_hisparse_stream_priorities(value: str | None) -> dict[str, str | int]:
+    """Parse `VLLM_HISPARSE_STREAM_PRIO`: comma-separated `copy=<level>`
+    (the index groups' copy streams) and `pred=<level>` (the `:early`
+    predictor stream), with `<level>` `high`, `low` or a CUDA priority
+    number. A stream that is not named keeps the default priority."""
+    parts: dict[str, str | int] = {}
+    if value is None or not value.strip():
+        return parts
+    for item in value.split(","):
+        name, sep, level = (part.strip().lower() for part in item.partition("="))
+        if not sep or name not in _STREAM_PRIO_STREAMS or name in parts:
+            raise ValueError(
+                f"VLLM_HISPARSE_STREAM_PRIO={value!r}: expected comma-separated "
+                "'copy=<level>' and 'pred=<level>', each at most once."
+            )
+        if level in _STREAM_PRIO_LEVELS:
+            parts[name] = level
+            continue
+        try:
+            parts[name] = int(level)
+        except ValueError:
+            raise ValueError(
+                f"VLLM_HISPARSE_STREAM_PRIO={value!r}: a level is 'high', 'low' "
+                "or an integer CUDA stream priority."
+            ) from None
+    return parts
+
+
+@functools.cache
+def _hisparse_stream_priorities(device_index: int) -> dict[str, int]:
+    parts = parse_hisparse_stream_priorities(envs.VLLM_HISPARSE_STREAM_PRIO)
+    if not parts:
+        return {}
+    if not current_platform.is_cuda():
+        logger.warning(
+            "VLLM_HISPARSE_STREAM_PRIO=%s is ignored: it needs CUDA.",
+            envs.VLLM_HISPARSE_STREAM_PRIO,
+        )
+        return {}
+    least, greatest = cuda_stream_priority_range(torch.device("cuda", device_index))
+    levels = {"high": greatest, "low": least}
+    priorities = {
+        name: levels[level] if isinstance(level, str) else level
+        for name, level in parts.items()
+    }
+    logger.info(
+        "HiSparse stream priorities on cuda:%d (device range: least %d, the "
+        "default, to greatest %d): copy streams %s, predictor stream %s.",
+        device_index,
+        least,
+        greatest,
+        priorities.get("copy", "default"),
+        priorities.get("pred", "default"),
+    )
+    return priorities
+
+
+def new_hisparse_stream(stream: str, device: torch.device) -> torch.Stream:
+    """A new unpooled HiSparse stream (`stream` is "copy" or "pred") with
+    its `VLLM_HISPARSE_STREAM_PRIO` priority, if any."""
+    index = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    priority = _hisparse_stream_priorities(index).get(stream)
+    created = new_unpooled_stream(device, priority=priority)
+    if priority is not None:
+        logger.info_once(
+            "HiSparse %s streams get priority %d (the first one reports %d).",
+            stream,
+            priority,
+            created.priority,
+        )
+    return created
+
+
 def _create_copy_stream(device: torch.device) -> torch.Stream:
-    return new_unpooled_stream(device)
+    return new_hisparse_stream("copy", device)
 
 
 class HiSparseIndexGroup:
@@ -1126,6 +1213,7 @@ class HiSparseRuntime:
         ready_event: torch.Event,
         max_union_rows: int,
         num_valid_rows: torch.Tensor | None = None,
+        gather_rows: int | None = None,
     ) -> None:
         """Make predicted rows resident before this layer resolves its top-k.
 
@@ -1139,6 +1227,9 @@ class HiSparseRuntime:
         and copies only the rest. Rows only change residency, never the
         attention inputs. The group's layers share the slot map, so every
         layer of the group gets the rows, like a staged group swap.
+        `gather_rows` splits each gather into launches of at most that many
+        rows of the swap plan (fewer blocks per launch); every row copies
+        its own entries, so the result is the same.
         """
         assert self.is_group_leader
         num_rows, width = predicted_indices.shape
@@ -1180,14 +1271,23 @@ class HiSparseRuntime:
                 device_handle.view.block_size if device_handle.view is not None else 0,
                 num_valid_rows,
             )
+            chunks = (
+                [slice(None)]
+                if gather_rows is None
+                else [
+                    slice(start, start + gather_rows)
+                    for start in range(0, num_rows, gather_rows)
+                ]
+            )
             for runtime in (self, *group.followers):
-                self.cache_ops.hisparse_gather_compact(
-                    runtime.host_cache,
-                    runtime.hot.cache,
-                    swap_host_physical_rows,
-                    swap_device_physical_rows,
-                    swap_counts,
-                )
+                for rows in chunks:
+                    self.cache_ops.hisparse_gather_compact(
+                        runtime.host_cache,
+                        runtime.hot.cache,
+                        swap_host_physical_rows[rows],
+                        swap_device_physical_rows[rows],
+                        swap_counts[rows],
+                    )
 
 
 class HiSparseSlotInvalidator:

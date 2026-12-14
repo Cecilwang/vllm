@@ -497,6 +497,7 @@ class Glm5NextHiSparsePrefetch:
                 scratch=scratch,
                 ready_event=target.ready_event,
                 max_union_rows=self.max_union_rows,
+                gather_rows=self.spec.gather_rows,
                 num_valid_rows=mla_metadata.query_start_loc[-1:],
             )
         else:
@@ -509,6 +510,7 @@ class Glm5NextHiSparsePrefetch:
                 scratch=scratch,
                 ready_event=target.ready_event,
                 max_union_rows=self.max_union_rows,
+                gather_rows=self.spec.gather_rows,
             )
         if self.markers is not None:
             with copy_stream:
