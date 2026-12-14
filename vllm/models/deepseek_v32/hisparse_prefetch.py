@@ -36,6 +36,7 @@ from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import fp8_fp4_paged_mqa_logits, mqa_logits_mx_inputs
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.ops.common import pack_seq_triton
 from vllm.v1.hisparse.prefetch import (
     MARK_DIAG_END,
     MARK_DIAG_START,
@@ -52,6 +53,7 @@ from vllm.v1.hisparse.prefetch import (
     layer_diagnostics,
     parse_hisparse_prefetch_spec,
     set_active_hisparse_prefetch,
+    snapshot_resident_rows,
 )
 from vllm.v1.hisparse.runtime import is_hisparse_group_prefetch_batch
 
@@ -122,23 +124,40 @@ def _predict_decode_topk(
     num_topk: int,
     topk: SparseIndexerTopk,
     logits_dtype: torch.dtype,
-    first_row_only: bool,
+    rows: str,
 ) -> tuple[int, int]:
     """Score the indexer K cache with another query, without a cache write.
 
     The decode branch of `sparse_attn_indexer` (logits kernel and metadata)
-    for a pure, uniform decode step, with `num_topk` entries per row: the
-    first decode row of each request into `out[:requests]`, or every decode
-    row into `out[:rows]`. Returns (requests, decode rows per request).
+    for a pure decode step, with `num_topk` entries per predicted row:
+
+    - "first": the first decode row of each request, into `out[:requests]`;
+    - "all": every decode row, into `out[:rows]`;
+    - "union": per request, the element-wise max over its decode rows of the
+      logits (each row masked to its own length; padding rows and rows past
+      a request's decode length masked out), into `out[:requests]`.
+
+    "first" and "all" need a uniform step (every request has the same number
+    of decode rows); "union" also takes the padded layout of
+    `sparse_attn_indexer`. Returns (requests, decode rows per request).
     """
     decode = metadata.decode
-    assert decode is not None and not decode.requires_padding
+    assert decode is not None
     num_decode_tokens = metadata.num_decode_tokens
-    num_requests = decode.decode_lens.shape[0]
-    next_n = num_decode_tokens // num_requests
-    num_rows = num_requests * next_n
+    decode_lens = decode.decode_lens
+    num_requests = decode_lens.shape[0]
+    padded = decode.requires_padding or num_decode_tokens % num_requests != 0
+    assert rows == "union" or not padded
     kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache=False)
-    q = q_fp8[:num_decode_tokens].reshape(num_requests, next_n, *q_fp8.shape[1:])
+    if padded:
+        q = pack_seq_triton(q_fp8[:num_decode_tokens], decode_lens)
+        weights = pack_seq_triton(
+            weights[:num_decode_tokens], decode_lens, pad_value=0
+        ).reshape(-1, *weights.shape[1:])
+    else:
+        q = q_fp8[:num_decode_tokens].reshape(num_requests, -1, *q_fp8.shape[1:])
+    next_n = q.shape[1]
+    num_rows = num_requests * next_n
     seq_lens = decode.seq_lens[:num_requests]
     q_scale, decode_weights = mqa_logits_mx_inputs(
         q, None, weights[:num_rows], logits_dtype
@@ -157,23 +176,39 @@ def _predict_decode_topk(
         ),
         seq_lens.view(-1),
     )
-    if not first_row_only:
+    if rows == "all":
         topk(logits, seq_lens, next_n, out[:num_rows], num_topk, metadata.max_seq_len)
         return num_requests, next_n
+    row_ends = type(topk)._row_ends(seq_lens, next_n, num_rows)
     # Keep the real logits' row stride: the top-k kernels size their work by it.
-    first_rows = logits.unflatten(0, (num_requests, next_n))[:, 0]
-    first_logits = torch.empty_strided(
-        first_rows.shape,
+    request_logits = torch.empty_strided(
+        (num_requests, logits.shape[1]),
         (logits.stride(0), 1),
         dtype=logits.dtype,
         device=logits.device,
     )
-    first_logits.copy_(first_rows)
-    row_ends = type(topk)._row_ends(seq_lens, next_n, num_rows)
-    first_row_ends = row_ends.view(num_requests, next_n)[:, :1].contiguous()
+    if rows == "first":
+        request_logits.copy_(logits.unflatten(0, (num_requests, next_n))[:, 0])
+        request_ends = row_ends.view(num_requests, next_n)[:, :1].contiguous()
+    else:
+        assert rows == "union"
+        # A row past its request's decode length is padding: no positions.
+        row_in_request = (
+            torch.arange(next_n, device=decode_lens.device)[None, :]
+            < decode_lens[:, None]
+        )
+        row_ends = torch.where(row_in_request.reshape(-1), row_ends, 0)
+        columns = torch.arange(logits.shape[1], device=logits.device)
+        logits.masked_fill_(columns[None, :] >= row_ends[:, None], float("-inf"))
+        torch.amax(
+            logits.unflatten(0, (num_requests, next_n)), dim=1, out=request_logits
+        )
+        # Below the longest row's end every column is a valid position of
+        # that row, so no -inf is left there.
+        request_ends = row_ends.view(num_requests, next_n).amax(dim=1, keepdim=True)
     topk(
-        first_logits,
-        first_row_ends,
+        request_logits,
+        request_ends,
         1,
         out[:num_requests],
         num_topk,
@@ -207,6 +242,9 @@ class DeepseekV32HiSparsePrefetch:
         self._predicted: dict[int, PredictedRows] = {}
         self.num_topk = num_topk
         self.scratch: HiSparsePrefetchScratch | None = None
+        # Hot-buffer slot maps before each prefetch, for the eviction counter.
+        self.resident_scratch: torch.Tensor | None = None
+        self._rows = "all" if spec.all_rows else "union" if spec.union_rows else "first"
         rows_per_request = 1
         if spec.predict:
             from vllm.model_executor.layers.indexer_topk import get_indexer_topk
@@ -225,6 +263,15 @@ class DeepseekV32HiSparsePrefetch:
                     max_rows * rows_per_request,
                 )
             self.scratch = HiSparsePrefetchScratch.allocate(max_rows, num_topk, device)
+            if spec.diagnostics:
+                self.resident_scratch = torch.empty(
+                    (
+                        scheduler_config.max_num_seqs,
+                        targets[0].group.leader.runtime.hot_buffer_stride,
+                    ),
+                    dtype=torch.int32,
+                    device=device,
+                )
             # fused_norm_rope's top-k argument; it fills nothing without an
             # indexer.
             self._dummy_topk = torch.empty(
@@ -246,7 +293,11 @@ class DeepseekV32HiSparsePrefetch:
             "on" if spec.predict else "off",
             spec.name,
             num_topk,
-            "every decode row" if spec.all_rows else "the first decode row",
+            {
+                "all": "every decode row",
+                "union": "the union (max score) of each request's decode rows",
+                "first": "the first decode row",
+            }[self._rows],
             "after the source's exact copies"
             if spec.wait_source
             else "right after the predictor",
@@ -552,16 +603,22 @@ class DeepseekV32HiSparsePrefetch:
         if not isinstance(index_metadata, DeepseekV32IndexerMetadata):
             return
         decode = index_metadata.decode
-        if index_metadata.num_prefills or decode is None or decode.requires_padding:
+        if index_metadata.num_prefills or decode is None:
             return
         num_tokens = index_metadata.num_decode_tokens
         num_requests = decode.decode_lens.shape[0]
-        if num_requests == 0 or num_tokens % num_requests:
+        if num_requests == 0:
+            return
+        # Requests with different numbers of decode rows take the padded
+        # layout, which only the union prediction handles.
+        if (
+            decode.requires_padding or num_tokens % num_requests
+        ) and self._rows != "union":
             return
         scratch = self.scratch
         assert scratch is not None
         width = scratch.predicted.shape[1]
-        if self.spec.all_rows:
+        if self._rows == "all":
             # One request's positions bound its union in the resolver.
             predicted_rows = num_tokens
             positions_per_request = num_tokens // num_requests * width
@@ -604,7 +661,7 @@ class DeepseekV32HiSparsePrefetch:
             num_topk=self.num_topk,
             topk=self.topk,
             logits_dtype=indexer.indexer_op.logits_dtype,
-            first_row_only=not self.spec.all_rows,
+            rows=self._rows,
         )
         self._mark(group.selector_idx, MARK_PREDICTOR_END)
         target.ready_event.record(compute_stream)
@@ -612,10 +669,18 @@ class DeepseekV32HiSparsePrefetch:
         copy_stream.wait_event(target.ready_event)
         if self.spec.wait_source and target.source_stream is not None:
             copy_stream.wait_stream(target.source_stream)
+        resident = None
+        if self.resident_scratch is not None and group.selector_idx in self.counted:
+            # The slot maps just before the prefetch resolve, for the
+            # eviction counter (same stream, so nothing runs in between).
+            with copy_stream:
+                resident = snapshot_resident_rows(
+                    runtime, self.resident_scratch, num_requests
+                )
         if self.markers is not None:
             with copy_stream:
                 self._mark(group.selector_idx, MARK_PREFETCH_START)
-        if self.spec.all_rows:
+        if self._rows == "all":
             # The group's own resolve layout: rows grouped by request, padded
             # rows past the batch's tokens masked.
             runtime.prefetch_predicted_rows(
@@ -647,21 +712,25 @@ class DeepseekV32HiSparsePrefetch:
         if target.source_stream is not None and self.spec.wait_source:
             self._launched.append(target.source_stream)
         if self.spec.diagnostics and group.selector_idx in self.counted:
-            if self.spec.all_rows:
+            if self._rows == "all":
                 request_rows = self._request_rows(mla_metadata, num_tokens)
                 self._predicted[group.selector_idx] = PredictedRows(
                     predicted[:num_tokens],
                     request_rows,
                     first_rows_of_requests(request_rows),
                     scratch,
+                    resident,
                 )
             else:
+                # One predicted row per request (first row or union); it
+                # also stands for the request's first decode row.
                 request_rows = scratch.request_ids[:num_requests].long()
                 self._predicted[group.selector_idx] = PredictedRows(
                     predicted[:num_requests],
                     request_rows,
                     torch.ones_like(request_rows, dtype=torch.bool),
                     scratch,
+                    resident,
                 )
 
     def _count(self, group: _Group, predicted: PredictedRows | None) -> None:

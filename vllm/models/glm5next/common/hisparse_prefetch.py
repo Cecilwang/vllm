@@ -36,6 +36,7 @@ from vllm.v1.hisparse.prefetch import (
     layer_diagnostics,
     parse_hisparse_prefetch_spec,
     set_active_hisparse_prefetch,
+    snapshot_resident_rows,
 )
 from vllm.v1.hisparse.runtime import is_hisparse_group_prefetch_batch
 
@@ -120,6 +121,7 @@ class Glm5NextHiSparsePrefetch:
         self._predicted: dict[int, PredictedRows] = {}
         self.num_pools = num_pools
         self.scratch: HiSparsePrefetchScratch | None = None
+        self.resident_scratch: torch.Tensor | None = None
         width = 0
         if spec.predict:
             from vllm.model_executor.layers.indexer_topk import get_indexer_topk
@@ -144,6 +146,16 @@ class Glm5NextHiSparsePrefetch:
                     max_rows * rows_per_request,
                 )
             self.scratch = HiSparsePrefetchScratch.allocate(max_rows, width, device)
+            if spec.diagnostics:
+                # Hot-buffer slot maps before each prefetch (eviction counter).
+                self.resident_scratch = torch.empty(
+                    (
+                        scheduler_config.max_num_seqs,
+                        targets[0].cache.runtime.hot_buffer_stride,
+                    ),
+                    dtype=torch.int32,
+                    device=device,
+                )
             # "auto" takes the fast kernels for 512/1024/2048 pools and the
             # per-row kernel (up to 8192) for other sizes.
             self.topk: SparseIndexerTopk = get_indexer_topk("auto")
@@ -187,8 +199,8 @@ class Glm5NextHiSparsePrefetch:
             return None
         parallel_config = vllm_config.parallel_config
         reason = None
-        if spec.renorm:
-            reason = "S<d> is only for the DeepSeek-V3.2 family"
+        if spec.renorm or spec.union_rows:
+            reason = "S<d> and :union are only for the DeepSeek-V3.2 family"
         elif vllm_config.attention_config.hisparse_config is None:
             reason = "HiSparse is off"
         elif not current_platform.is_cuda():
@@ -461,8 +473,16 @@ class Glm5NextHiSparsePrefetch:
         self._mark(target.layer_idx, MARK_PREDICTOR_END)
         target.ready_event.record(compute_stream)
         copy_stream = runtime.index_group.copy_stream
+        copy_stream.wait_event(target.ready_event)
+        resident = None
+        if self.resident_scratch is not None and target.layer_idx in self.counted:
+            # The slot map just before the prefetch resolve, for the eviction
+            # counter (same stream, so nothing runs in between).
+            with copy_stream:
+                resident = snapshot_resident_rows(
+                    runtime, self.resident_scratch, num_requests
+                )
         if self.markers is not None:
-            copy_stream.wait_event(target.ready_event)
             with copy_stream:
                 self._mark(target.layer_idx, MARK_PREFETCH_START)
         if self.spec.all_rows:
@@ -502,6 +522,7 @@ class Glm5NextHiSparsePrefetch:
                     request_rows,
                     first_rows_of_requests(request_rows),
                     scratch,
+                    resident,
                 )
             else:
                 request_rows = scratch.request_ids[:num_requests].long()
@@ -510,6 +531,7 @@ class Glm5NextHiSparsePrefetch:
                     request_rows,
                     torch.ones_like(request_rows, dtype=torch.bool),
                     scratch,
+                    resident,
                 )
 
     def _count(self, counted: _Counted, predicted: PredictedRows | None) -> None:
