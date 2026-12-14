@@ -1,0 +1,704 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""HiSparse predictive prefetch for the DeepSeek-V3.2 family (GLM-5.3).
+
+The design, the switch and the limits are in `vllm/v1/hisparse/prefetch.py`.
+Here a selector (a layer with its own indexer) and the layers after it that
+reuse its top-k form one HiSparse index group: one slot map and LRU, one
+copy stream, one hot buffer per layer. A target is a selector; its predictor
+is the selector's own indexer query path (the kernels and the call order of
+`DeepseekV32Attention.forward`, as in `janus_probe._index_query`) on the
+attention input of layer l - d, scored like the decode path of
+`sparse_attn_indexer` without a cache write. Its prefetch resolves once and
+gathers into the hot buffer of every layer of the group.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch import nn
+
+import vllm.envs as envs
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
+from vllm.model_executor.layers.sparse_attn_indexer import (
+    as_fp32_logits,
+    kv_cache_as_quant_view,
+)
+from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+from vllm.models.deepseek_v32.common.kernels import fused_norm_rope, fused_q
+from vllm.platforms import current_platform
+from vllm.utils.deep_gemm import fp8_fp4_paged_mqa_logits, mqa_logits_mx_inputs
+from vllm.v1.attention.backend import max_decode_query_len
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.hisparse.prefetch import (
+    MARK_DIAG_END,
+    MARK_DIAG_START,
+    MARK_PREDICTOR_END,
+    MARK_PREDICTOR_START,
+    MARK_PREFETCH_END,
+    MARK_PREFETCH_START,
+    HiSparsePrefetchScratch,
+    HiSparsePrefetchSpec,
+    PredictedRows,
+    check_hisparse_prefetch_width,
+    first_rows_of_requests,
+    launch_marker,
+    layer_diagnostics,
+    parse_hisparse_prefetch_spec,
+    set_active_hisparse_prefetch,
+)
+from vllm.v1.hisparse.runtime import is_hisparse_group_prefetch_batch
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.v1.hisparse.runtime import HiSparseCacheHandle
+
+logger = init_logger(__name__)
+
+
+@dataclass(slots=True)
+class _Group:
+    """A selector and the layers that reuse its top-k (one index group)."""
+
+    selector_idx: int
+    attn: DeepseekV32Attention
+    # The group's cache handles, the selector's (the leader) first.
+    members: tuple[HiSparseCacheHandle, ...]
+
+    @property
+    def leader(self) -> HiSparseCacheHandle:
+        return self.members[0]
+
+
+def _selector_group(layer: nn.Module) -> _Group | None:
+    """The index group that `layer` leads, or None for other layers."""
+    attn = getattr(layer, "self_attn", None)
+    if not isinstance(attn, DeepseekV32Attention) or attn.indexer is None:
+        return None
+    cache = attn.hisparse_cache
+    if (
+        cache is None
+        or not cache.runtime.is_group_leader
+        or attn.topk_indices_buffer is None
+    ):
+        return None
+    layer_idx = getattr(layer, "layer_idx", None)
+    assert isinstance(layer_idx, int)
+    members = tuple(cache.index_group_caches)
+    assert members[0] is cache
+    return _Group(layer_idx, attn, members)
+
+
+@dataclass(slots=True)
+class _Target:
+    group: _Group
+    source_idx: int
+    # d > 0 predicts after the source's attention; d = 0 before the target's.
+    after_source: bool
+    # S<d>: layer l's input norm and the source's input norm weight.
+    target_norm: RMSNorm | None
+    source_norm_weight: torch.Tensor | None
+    # The copy stream of the source's index group, for `:wait`.
+    source_stream: torch.Stream | None
+    ready_event: torch.Event
+
+
+def _predict_decode_topk(
+    q_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    metadata: DeepseekV32IndexerMetadata,
+    kv_cache: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    head_dim: int,
+    max_model_len: int,
+    num_topk: int,
+    topk: SparseIndexerTopk,
+    logits_dtype: torch.dtype,
+    first_row_only: bool,
+) -> tuple[int, int]:
+    """Score the indexer K cache with another query, without a cache write.
+
+    The decode branch of `sparse_attn_indexer` (logits kernel and metadata)
+    for a pure, uniform decode step, with `num_topk` entries per row: the
+    first decode row of each request into `out[:requests]`, or every decode
+    row into `out[:rows]`. Returns (requests, decode rows per request).
+    """
+    decode = metadata.decode
+    assert decode is not None and not decode.requires_padding
+    num_decode_tokens = metadata.num_decode_tokens
+    num_requests = decode.decode_lens.shape[0]
+    next_n = num_decode_tokens // num_requests
+    num_rows = num_requests * next_n
+    kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache=False)
+    q = q_fp8[:num_decode_tokens].reshape(num_requests, next_n, *q_fp8.shape[1:])
+    seq_lens = decode.seq_lens[:num_requests]
+    q_scale, decode_weights = mqa_logits_mx_inputs(
+        q, None, weights[:num_rows], logits_dtype
+    )
+    logits = as_fp32_logits(
+        fp8_fp4_paged_mqa_logits(
+            (q, q_scale),
+            kv_cache,
+            decode_weights,
+            seq_lens,
+            decode.block_table,
+            decode.schedule_metadata,
+            max_model_len=max_model_len,
+            logits_dtype=logits_dtype,
+            indices=decode.indices,
+        ),
+        seq_lens.view(-1),
+    )
+    if not first_row_only:
+        topk(logits, seq_lens, next_n, out[:num_rows], num_topk, metadata.max_seq_len)
+        return num_requests, next_n
+    # Keep the real logits' row stride: the top-k kernels size their work by it.
+    first_rows = logits.unflatten(0, (num_requests, next_n))[:, 0]
+    first_logits = torch.empty_strided(
+        first_rows.shape,
+        (logits.stride(0), 1),
+        dtype=logits.dtype,
+        device=logits.device,
+    )
+    first_logits.copy_(first_rows)
+    row_ends = type(topk)._row_ends(seq_lens, next_n, num_rows)
+    first_row_ends = row_ends.view(num_requests, next_n)[:, :1].contiguous()
+    topk(
+        first_logits,
+        first_row_ends,
+        1,
+        out[:num_requests],
+        num_topk,
+        metadata.max_seq_len,
+    )
+    return num_requests, next_n
+
+
+class DeepseekV32HiSparsePrefetch:
+    """Predicts each selector's top-k from an earlier layer and prefetches its
+    index group, and with `:diag` counts every layer's rows."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        spec: HiSparsePrefetchSpec,
+        targets: list[_Target],
+        groups: list[_Group],
+        num_topk: int,
+        device: torch.device,
+    ) -> None:
+        self.spec = spec
+        self.targets_by_source = {target.source_idx: target for target in targets}
+        self.counted: dict[int, _Group] = {}
+        self.markers = (
+            torch.zeros(8, dtype=torch.int32, device=device) if spec.markers else None
+        )
+        self._pending: tuple[_Target, torch.Tensor, torch.Tensor] | None = None
+        self._launched: list[torch.Stream] = []
+        # Predictions of this forward, for the counters of their selectors.
+        self._predicted: dict[int, PredictedRows] = {}
+        self.num_topk = num_topk
+        self.scratch: HiSparsePrefetchScratch | None = None
+        rows_per_request = 1
+        if spec.predict:
+            from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+
+            model_top_k = vllm_config.model_config.hf_text_config.index_topk
+            rows_per_request = max_decode_query_len(vllm_config) if spec.all_rows else 1
+            check_hisparse_prefetch_width(
+                vllm_config, model_top_k, num_topk, rows_per_request, device
+            )
+            self.max_union_rows = rows_per_request * num_topk
+            scheduler_config = vllm_config.scheduler_config
+            max_rows = scheduler_config.max_num_seqs
+            if spec.all_rows:
+                max_rows = min(
+                    scheduler_config.max_num_batched_tokens,
+                    max_rows * rows_per_request,
+                )
+            self.scratch = HiSparsePrefetchScratch.allocate(max_rows, num_topk, device)
+            # fused_norm_rope's top-k argument; it fills nothing without an
+            # indexer.
+            self._dummy_topk = torch.empty(
+                (1, model_top_k), dtype=torch.int32, device=device
+            )
+            # "auto" takes the fast kernels for 512/1024/2048 entries and the
+            # per-row kernel (up to 8192) for other sizes.
+            self.topk: SparseIndexerTopk = get_indexer_topk("auto")
+            for target in targets:
+                target.group.leader.runtime.index_group.enable_prefetch_stats()
+        if spec.diagnostics:
+            for group in groups:
+                self._add_counted(group)
+        logger.info_once(
+            "HiSparse prefetch %s: %s, %d top-k entries per predicted row, "
+            "predicting %s, %s; target selectors %s from source layers %s "
+            "(each prefetch fills its selector's index group); counters on "
+            "for selectors %s, trace markers %s.",
+            "on" if spec.predict else "off",
+            spec.name,
+            num_topk,
+            "every decode row" if spec.all_rows else "the first decode row",
+            "after the source's exact copies"
+            if spec.wait_source
+            else "right after the predictor",
+            tuple(t.group.selector_idx for t in targets),
+            tuple(t.source_idx for t in targets),
+            tuple(self.counted),
+            "on" if spec.markers else "off",
+        )
+
+    @classmethod
+    def create(
+        cls,
+        vllm_config: VllmConfig,
+        layers: nn.ModuleList,
+        start_layer: int,
+        end_layer: int,
+    ) -> DeepseekV32HiSparsePrefetch | None:
+        spec = parse_hisparse_prefetch_spec(envs.VLLM_HISPARSE_PREFETCH)
+        if spec is None:
+            return None
+        parallel_config = vllm_config.parallel_config
+        top_k = getattr(vllm_config.model_config.hf_text_config, "index_topk", None)
+        reason = None
+        if vllm_config.attention_config.hisparse_config is None:
+            reason = "HiSparse is off"
+        elif not current_platform.is_cuda():
+            reason = "it needs CUDA"
+        elif (
+            parallel_config.decode_context_parallel_size > 1
+            or parallel_config.prefill_context_parallel_size > 1
+        ):
+            reason = "it does not support context parallelism"
+        elif top_k is None:
+            reason = "it needs a sparse indexer"
+        if reason is not None:
+            logger.warning(
+                "VLLM_HISPARSE_PREFETCH=%s is ignored: %s.",
+                envs.VLLM_HISPARSE_PREFETCH,
+                reason,
+            )
+            return None
+
+        groups: dict[int, _Group] = {}
+        for idx in range(start_layer, end_layer):
+            group = _selector_group(layers[idx])
+            if group is not None:
+                groups[idx] = group
+        targets: list[_Target] = []
+        for idx, group in groups.items() if spec.distance is not None else ():
+            assert spec.distance is not None
+            source = idx - spec.distance
+            if source < start_layer:
+                continue
+            if any(source < other < idx for other in groups):
+                logger.warning_once(
+                    "HiSparse prefetch skips selector %d: a selector lies "
+                    "between it and its source layer %d.",
+                    idx,
+                    source,
+                )
+                continue
+            source_layer: Any = layers[source]
+            target_layer: Any = layers[idx]
+            source_attn = getattr(source_layer, "self_attn", None)
+            source_cache = getattr(source_attn, "hisparse_cache", None)
+            source_stream = None
+            if source_cache is not None:
+                stream = source_cache.runtime.index_group.copy_stream
+                if stream is not group.leader.runtime.index_group.copy_stream:
+                    source_stream = stream
+            targets.append(
+                _Target(
+                    group=group,
+                    source_idx=source,
+                    after_source=spec.distance > 0,
+                    target_norm=target_layer.input_layernorm if spec.renorm else None,
+                    source_norm_weight=(
+                        source_layer.input_layernorm.weight if spec.renorm else None
+                    ),
+                    source_stream=source_stream,
+                    ready_event=torch.Event(),
+                )
+            )
+        if spec.predict and not targets:
+            logger.warning(
+                "VLLM_HISPARSE_PREFETCH=%s found no target selector.",
+                envs.VLLM_HISPARSE_PREFETCH,
+            )
+            return None
+        if not targets and not spec.diagnostics:
+            return None
+        num_topk = 0
+        if targets:
+            num_topk = math.ceil(spec.multiple * top_k)
+            if num_topk > 8192:
+                raise ValueError(
+                    f"VLLM_HISPARSE_PREFETCH selects {num_topk} entries; the "
+                    "per-row top-k kernel takes at most 8192."
+                )
+        device = torch.device(
+            current_platform.device_type, torch.accelerator.current_device_index()
+        )
+        prefetch = cls(
+            vllm_config, spec, targets, list(groups.values()), num_topk, device
+        )
+        set_active_hisparse_prefetch(prefetch)
+        return prefetch
+
+    def add_counted_layer(self, layer: nn.Module) -> None:
+        """Count a layer that the target model does not run (the MTP layer)."""
+        if not self.spec.diagnostics:
+            return
+        group = _selector_group(layer)
+        if group is None:
+            return
+        self._add_counted(group)
+        # Its decoder layer then calls the sublayer hooks.
+        layer.hisparse_prefetch = self
+        logger.info(
+            "HiSparse per-layer counters also count layer %d.", group.selector_idx
+        )
+
+    def _add_counted(self, group: _Group) -> None:
+        self.counted[group.selector_idx] = group
+        for member in group.members:
+            member.runtime.enable_layer_diagnostics()
+
+    def begin_forward(self) -> None:
+        self._pending = None
+        self._launched.clear()
+        self._predicted.clear()
+
+    def before_sublayer(
+        self, layer_idx: int, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        """Called with the hidden state that layer `layer_idx`'s attention is
+        about to receive."""
+        target = self.targets_by_source.get(layer_idx)
+        if target is None:
+            return
+        if target.after_source:
+            self._pending = (target, hidden_states, positions)
+        else:
+            self._prefetch(target, hidden_states, positions)
+
+    def after_sublayer(self, layer_idx: int) -> None:
+        # Count this layer first: a pending prediction for a later selector
+        # reuses the scratch.
+        group = self.counted.get(layer_idx)
+        if group is not None:
+            self._count(group, self._predicted.pop(layer_idx, None))
+        pending = self._pending
+        if pending is None or pending[0].source_idx != layer_idx:
+            return
+        self._pending = None
+        self._prefetch(*pending)
+
+    def finish_forward(self) -> None:
+        """Join every copy stream a prefetch used in this forward.
+
+        Each selector's own resolve already joins its stream; this keeps a
+        CUDA-graph capture valid even if that resolve did not run.
+        """
+        self._pending = None
+        self._predicted.clear()
+        if not self._launched:
+            return
+        compute_stream = torch.accelerator.current_stream()
+        for copy_stream in self._launched:
+            compute_stream.wait_stream(copy_stream)
+        self._launched.clear()
+
+    def _mark(self, layer_idx: int, phase: int) -> None:
+        if self.markers is not None:
+            launch_marker(self.markers, layer_idx, phase)
+
+    @staticmethod
+    def _decode_metadata(group: _Group) -> Any:
+        """The selector's attention metadata if this forward is a pure decode
+        step that the group resolves through HiSparse, else None."""
+        if not is_forward_context_available():
+            return None
+        forward_context = get_forward_context()
+        # Piecewise graph segments cannot fork the copy stream across the
+        # eager attention breaks.
+        if forward_context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            return None
+        attn_metadata = forward_context.attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return None
+        mla_metadata: Any = attn_metadata.get(group.attn.layer_name)
+        cache = group.leader
+        runtime = cache.runtime
+        if (
+            mla_metadata is None
+            or getattr(mla_metadata, "topk_start", 0) != 0
+            or getattr(mla_metadata, "shardq", None) is not None
+            or not is_hisparse_group_prefetch_batch(mla_metadata, runtime.max_swap_rows)
+            or cache.view is None
+            or cache.host_block_table is None
+            or runtime.cache_ops is None
+            or runtime.request_state_indices is None
+        ):
+            return None
+        return mla_metadata
+
+    @staticmethod
+    def _request_rows(mla_metadata: Any, num_rows: int) -> torch.Tensor:
+        """Batch row of each of the first `num_rows` decode rows; -1 past the
+        step's tokens (CUDA-graph padding)."""
+        rows = mla_metadata.req_id_per_token[:num_rows].long()
+        valid = (
+            torch.arange(num_rows, device=rows.device)
+            < mla_metadata.query_start_loc[-1:]
+        )
+        return torch.where(valid, rows, -1)
+
+    def _index_query(
+        self,
+        attn: DeepseekV32Attention,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        mla_metadata: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The selector's FP8 indexer query and head weights for another
+        hidden state: the kernels and arguments of
+        `DeepseekV32Attention.forward`, no cache write."""
+        indexer = attn.indexer
+        assert indexer is not None
+        qkv_lora = attn.fused_qkv_a_proj(hidden_states)[0]
+        q_c, kv_c, k_pe = qkv_lora.split(
+            [attn.q_lora_rank, attn.kv_lora_rank, attn.qk_rope_head_dim], dim=-1
+        )
+        index_weights = indexer.wk_weights_proj(hidden_states)[0][:, indexer.head_dim :]
+        # has_indexer=False with no cache: only the Q RMSNorm program runs.
+        q_c = fused_norm_rope(
+            positions,
+            q_c,
+            attn.q_a_layernorm.weight,
+            attn.q_a_layernorm.variance_epsilon,
+            kv_c,
+            attn.kv_a_layernorm.weight,
+            attn.kv_a_layernorm.variance_epsilon,
+            k_pe,
+            attn.rotary_emb.cos_sin_cache,
+            None,
+            None,
+            None,
+            1e-6,
+            None,
+            self._dummy_topk,
+            has_indexer=False,
+            index_rope_interleave=attn._index_rope_interleave,
+        )
+        index_q = indexer.wq_b(q_c)[0].view(-1, indexer.n_head, indexer.head_dim)
+        # fused_q's MQA part takes inputs shaped like the layer's own (so it
+        # picks the same kernel) and its output is dropped; the indexer part
+        # does not read them.
+        prepare_mqa_query = attn._should_prepare_mqa_query(
+            mla_metadata, get_forward_context().cudagraph_runtime_mode
+        )
+        num_tokens = hidden_states.shape[0]
+        q_pe = hidden_states.new_empty(
+            num_tokens, attn.num_local_heads, attn.qk_rope_head_dim
+        )
+        ql_nope = hidden_states.new_empty(
+            num_tokens,
+            attn.num_local_heads,
+            attn.kv_lora_rank if prepare_mqa_query else attn.qk_nope_head_dim,
+        )
+        index_q_fp8, index_weights_out, _ = fused_q(
+            positions,
+            q_pe,
+            attn.rotary_emb.cos_sin_cache,
+            index_q,
+            attn.indexer_rope_emb.cos_sin_cache,
+            ql_nope,
+            attn._q_scale,
+            index_weights,
+            indexer.softmax_scale,
+            indexer.n_head**-0.5,
+            has_indexer=True,
+            index_rope_interleave=attn._index_rope_interleave,
+            quantize_mqa=attn._fp8_query and prepare_mqa_query,
+        )
+        return index_q_fp8, index_weights_out
+
+    def _prefetch(
+        self, target: _Target, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        group = target.group
+        cache = group.leader
+        runtime = cache.runtime
+        mla_metadata = self._decode_metadata(group)
+        if mla_metadata is None:
+            return
+        attn = group.attn
+        indexer = attn.indexer
+        assert indexer is not None
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        index_metadata = attn_metadata.get(indexer.k_cache.prefix)
+        if not isinstance(index_metadata, DeepseekV32IndexerMetadata):
+            return
+        decode = index_metadata.decode
+        if index_metadata.num_prefills or decode is None or decode.requires_padding:
+            return
+        num_tokens = index_metadata.num_decode_tokens
+        num_requests = decode.decode_lens.shape[0]
+        if num_requests == 0 or num_tokens % num_requests:
+            return
+        scratch = self.scratch
+        assert scratch is not None
+        width = scratch.predicted.shape[1]
+        if self.spec.all_rows:
+            # One request's positions bound its union in the resolver.
+            predicted_rows = num_tokens
+            positions_per_request = num_tokens // num_requests * width
+        else:
+            predicted_rows = num_requests
+            positions_per_request = width
+        if (
+            positions_per_request > self.max_union_rows
+            or predicted_rows > scratch.predicted.shape[0]
+            # A token shard (sequence parallelism) has no full rows.
+            or hidden_states.shape[0] < positions.shape[0]
+            or num_tokens > hidden_states.shape[0]
+        ):
+            return
+
+        compute_stream = torch.accelerator.current_stream()
+        if self._launched:
+            # The targets share the scratch. The previous target's attention
+            # has already waited for its stream, so this wait costs no time;
+            # it guards the scratch if that target's own resolve did not run.
+            compute_stream.wait_stream(self._launched[-1])
+        self._mark(group.selector_idx, MARK_PREDICTOR_START)
+        hidden_states = hidden_states[:num_tokens]
+        positions = positions[:num_tokens]
+        if target.target_norm is not None:
+            assert target.source_norm_weight is not None
+            hidden_states = target.target_norm(
+                hidden_states / target.source_norm_weight
+            )
+        q_fp8, weights = self._index_query(attn, hidden_states, positions, mla_metadata)
+        predicted = scratch.predicted
+        num_requests, _ = _predict_decode_topk(
+            q_fp8,
+            weights,
+            index_metadata,
+            indexer.k_cache.kv_cache,
+            predicted,
+            head_dim=indexer.head_dim,
+            max_model_len=indexer.max_model_len,
+            num_topk=self.num_topk,
+            topk=self.topk,
+            logits_dtype=indexer.indexer_op.logits_dtype,
+            first_row_only=not self.spec.all_rows,
+        )
+        self._mark(group.selector_idx, MARK_PREDICTOR_END)
+        target.ready_event.record(compute_stream)
+        copy_stream = runtime.index_group.copy_stream
+        copy_stream.wait_event(target.ready_event)
+        if self.spec.wait_source and target.source_stream is not None:
+            copy_stream.wait_stream(target.source_stream)
+        if self.markers is not None:
+            with copy_stream:
+                self._mark(group.selector_idx, MARK_PREFETCH_START)
+        if self.spec.all_rows:
+            # The group's own resolve layout: rows grouped by request, padded
+            # rows past the batch's tokens masked.
+            runtime.prefetch_predicted_rows(
+                device_handle=cache,
+                predicted_indices=predicted[:num_tokens],
+                request_ids=mla_metadata.req_id_per_token,
+                block_table=cache.host_block_table,
+                block_size=mla_metadata.block_size,
+                scratch=scratch,
+                ready_event=target.ready_event,
+                max_union_rows=self.max_union_rows,
+                num_valid_rows=mla_metadata.query_start_loc[-1:],
+            )
+        else:
+            runtime.prefetch_predicted_rows(
+                device_handle=cache,
+                predicted_indices=predicted[:num_requests],
+                request_ids=scratch.request_ids,
+                block_table=cache.host_block_table,
+                block_size=mla_metadata.block_size,
+                scratch=scratch,
+                ready_event=target.ready_event,
+                max_union_rows=self.max_union_rows,
+            )
+        if self.markers is not None:
+            with copy_stream:
+                self._mark(group.selector_idx, MARK_PREFETCH_END)
+        self._launched.append(copy_stream)
+        if target.source_stream is not None and self.spec.wait_source:
+            self._launched.append(target.source_stream)
+        if self.spec.diagnostics and group.selector_idx in self.counted:
+            if self.spec.all_rows:
+                request_rows = self._request_rows(mla_metadata, num_tokens)
+                self._predicted[group.selector_idx] = PredictedRows(
+                    predicted[:num_tokens],
+                    request_rows,
+                    first_rows_of_requests(request_rows),
+                    scratch,
+                )
+            else:
+                request_rows = scratch.request_ids[:num_requests].long()
+                self._predicted[group.selector_idx] = PredictedRows(
+                    predicted[:num_requests],
+                    request_rows,
+                    torch.ones_like(request_rows, dtype=torch.bool),
+                    scratch,
+                )
+
+    def _count(self, group: _Group, predicted: PredictedRows | None) -> None:
+        """Add this forward to the counters of the group's layers (compute
+        stream, after the selector's attention: its top-k, the group's swap
+        plan and the prefetch's swap plan are final)."""
+        mla_metadata = self._decode_metadata(group)
+        if mla_metadata is None:
+            return
+        leader = group.leader
+        num_rows = mla_metadata.num_decode_tokens
+        if num_rows == 0 or num_rows > leader.runtime.max_swap_rows:
+            return
+        exact = group.attn.topk_indices_buffer
+        assert exact is not None
+        request_rows = self._request_rows(mla_metadata, num_rows)
+        self._mark(group.selector_idx, MARK_DIAG_START)
+
+        def count(handle: HiSparseCacheHandle) -> torch.Tensor:
+            return layer_diagnostics(
+                leader.runtime,
+                handle,
+                exact_logical=exact[:num_rows],
+                request_rows=request_rows,
+                block_size=mla_metadata.block_size,
+                predicted=predicted,
+            )
+
+        values = count(leader)
+        for member in group.members:
+            diag = member.runtime.prefetch_diag
+            assert diag is not None
+            same_tables = (
+                member.block_table is leader.block_table
+                and member.host_block_table is leader.host_block_table
+            )
+            # Followers use the selector's top-k and swap plans; only their
+            # own residency tables could change what is host-backed.
+            diag.add_(values if same_tables else count(member))
+        self._mark(group.selector_idx, MARK_DIAG_END)

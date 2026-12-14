@@ -132,6 +132,7 @@ def _make_hisparse_worker() -> HiSparseConnectorWorker:
     worker._metrics_event = MagicMock()
     worker._metrics_pending = False
     worker._diag_reported = {}
+    worker._diag_runtimes = ()
     worker._layer_stats = None
     worker.leader_runtimes = []
     worker._invalidate_written_slots = MagicMock()
@@ -159,8 +160,6 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
         swap_stats_host=torch.empty(2, dtype=torch.uint64),
         prefetch_stats=None,
         prefetch_stats_host=None,
-        prefetch_diag=None,
-        prefetch_diag_host=None,
         stats_row_bytes=16,
         copy_stream=MagicMock(),
     )
