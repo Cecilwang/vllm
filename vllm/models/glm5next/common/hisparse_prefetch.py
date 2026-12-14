@@ -21,10 +21,19 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.hisparse.prefetch import (
+    MARK_DIAG_END,
+    MARK_DIAG_START,
+    MARK_PREDICTOR_END,
+    MARK_PREDICTOR_START,
+    MARK_PREFETCH_END,
+    MARK_PREFETCH_START,
     HiSparsePrefetchScratch,
     HiSparsePrefetchSpec,
-    accumulate_prefetch_diagnostics,
+    PredictedRows,
+    accumulate_layer_diagnostics,
     check_hisparse_prefetch_width,
+    first_rows_of_requests,
+    launch_marker,
     parse_hisparse_prefetch_spec,
 )
 from vllm.v1.hisparse.runtime import is_hisparse_group_prefetch_batch
@@ -41,10 +50,46 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# The engine's prefetch (one model per worker process), and MTP layers that the
+# drafter built before it.
+_ACTIVE: Glm5NextHiSparsePrefetch | None = None
+_PENDING_COUNTED: list[nn.Module] = []
 
-def _is_sparse_layer(layer: nn.Module) -> bool:
+
+def register_hisparse_counted_layer(layer: nn.Module) -> None:
+    """Add a layer outside `Glm5NextModel` (the MTP layer) to the per-layer
+    counters of `VLLM_HISPARSE_PREFETCH=...:diag`."""
+    if _ACTIVE is not None:
+        _ACTIVE.add_counted_layer(layer)
+    else:
+        _PENDING_COUNTED.append(layer)
+
+
+@dataclass(slots=True)
+class _Counted:
+    layer_idx: int
+    indexer: Indexer
+    mla_layer_name: str
+    cache: HiSparseCacheHandle
+
+
+def _counted_layer(layer: nn.Module) -> _Counted | None:
+    """The sparse-attention layer's HiSparse state, or None."""
     attention = getattr(layer, "self_attn", None)
-    return isinstance(attention, Glm5NextMLAAttention) and attention.indexer is not None
+    if not isinstance(attention, Glm5NextMLAAttention) or attention.indexer is None:
+        return None
+    mla = attention.mla_attn.mla_attn
+    cache = mla.hisparse_cache
+    if (
+        cache is None
+        or not cache.runtime.is_group_leader
+        or cache.runtime.index_group.followers
+        or attention.indexer.topk_indices_buffer is None
+    ):
+        return None
+    layer_idx = getattr(layer, "layer_idx", None)
+    assert isinstance(layer_idx, int)
+    return _Counted(layer_idx, attention.indexer, mla.layer_name, cache)
 
 
 @dataclass(slots=True)
@@ -62,74 +107,83 @@ class _Target:
     ready_event: torch.Event
 
 
-@dataclass(slots=True)
-class _Launch:
-    """A prefetch of this forward whose recall `:diag` counts later."""
-
-    target: _Target
-    num_requests: int
-    rows_per_request: int
-    block_size: int
-
-
 class Glm5NextHiSparsePrefetch:
-    """Predicts each sparse layer's top-k from an earlier layer and prefetches."""
+    """Predicts each sparse layer's top-k from an earlier layer and prefetches,
+    and with `:diag` counts each sparse layer's rows."""
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         spec: HiSparsePrefetchSpec,
         targets: list[_Target],
+        counted: list[_Counted],
         num_pools: int,
         model_top_k: int,
         device: torch.device,
     ) -> None:
-        from vllm.model_executor.layers.indexer_topk import get_indexer_topk
-        from vllm.models.glm5next.nvidia.sparse_indexer import (
-            predict_kpool_decode_topk,
-        )
-
-        self._predict_topk = predict_kpool_decode_topk
         self.spec = spec
-        self.num_pools = num_pools
-        indexer = targets[0].indexer
-        self.index_kpool = indexer.index_kpool
-        width = num_pools * self.index_kpool + self.index_kpool - 1
-        # Most decode rows that one request predicts.
-        rows_per_request = max_decode_query_len(vllm_config) if spec.all_rows else 1
-        check_hisparse_prefetch_width(
-            vllm_config, model_top_k, width, rows_per_request, device
-        )
-        self.max_union_rows = rows_per_request * width
-        scheduler_config = vllm_config.scheduler_config
-        max_rows = scheduler_config.max_num_seqs
-        if spec.all_rows:
-            max_rows = min(
-                scheduler_config.max_num_batched_tokens, max_rows * rows_per_request
-            )
-        self.scratch = HiSparsePrefetchScratch.allocate(max_rows, width, device)
-        # "auto" takes the fast kernels for 512/1024/2048 pools and the
-        # per-row kernel (up to 8192) for other sizes.
-        self.topk: SparseIndexerTopk = get_indexer_topk("auto")
         self.targets_by_source = {target.source_idx: target for target in targets}
-        for target in targets:
-            target.cache.runtime.index_group.enable_prefetch_stats(spec.diagnostics)
+        self.counted: dict[int, _Counted] = {}
+        self.markers = (
+            torch.zeros(8, dtype=torch.int32, device=device) if spec.markers else None
+        )
         self._pending: tuple[_Target, torch.Tensor, torch.Tensor] | None = None
         self._launched: list[torch.Stream] = []
-        self._diagnose: dict[int, _Launch] = {}
-        logger.info_once(
-            "HiSparse prefetch on: A%d, %.2fx top-k = %d pools (%d logical rows "
-            "per predicted row), predicting %s, diagnostics %s, target layers "
-            "%s from source layers %s.",
-            spec.distance,
-            spec.multiple,
-            num_pools,
-            width,
-            "every decode row" if spec.all_rows else "the first decode row",
-            "on" if spec.diagnostics else "off",
-            tuple(target.layer_idx for target in targets),
-            tuple(target.source_idx for target in targets),
-        )
+        # Predictions of this forward, for the counters of their targets.
+        self._predicted: dict[int, PredictedRows] = {}
+        self.num_pools = num_pools
+        self.scratch: HiSparsePrefetchScratch | None = None
+        width = 0
+        if spec.predict:
+            from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+            from vllm.models.glm5next.nvidia.sparse_indexer import (
+                predict_kpool_decode_topk,
+            )
+
+            self._predict_topk = predict_kpool_decode_topk
+            index_kpool = targets[0].indexer.index_kpool
+            width = num_pools * index_kpool + index_kpool - 1
+            # Most decode rows that one request predicts.
+            rows_per_request = max_decode_query_len(vllm_config) if spec.all_rows else 1
+            check_hisparse_prefetch_width(
+                vllm_config, model_top_k, width, rows_per_request, device
+            )
+            self.max_union_rows = rows_per_request * width
+            scheduler_config = vllm_config.scheduler_config
+            max_rows = scheduler_config.max_num_seqs
+            if spec.all_rows:
+                max_rows = min(
+                    scheduler_config.max_num_batched_tokens,
+                    max_rows * rows_per_request,
+                )
+            self.scratch = HiSparsePrefetchScratch.allocate(max_rows, width, device)
+            # "auto" takes the fast kernels for 512/1024/2048 pools and the
+            # per-row kernel (up to 8192) for other sizes.
+            self.topk: SparseIndexerTopk = get_indexer_topk("auto")
+            for target in targets:
+                target.cache.runtime.index_group.enable_prefetch_stats()
+        for layer in counted:
+            self._add_counted(layer)
+        if spec.predict:
+            logger.info_once(
+                "HiSparse prefetch on: A%d, %.2fx top-k = %d pools (%d logical "
+                "rows per predicted row), predicting %s, target layers %s from "
+                "source layers %s; counters %s, trace markers %s.",
+                spec.distance,
+                spec.multiple,
+                num_pools,
+                width,
+                "every decode row" if spec.all_rows else "the first decode row",
+                tuple(target.layer_idx for target in targets),
+                tuple(target.source_idx for target in targets),
+                "on" if spec.diagnostics else "off",
+                "on" if spec.markers else "off",
+            )
+        else:
+            logger.info_once(
+                "HiSparse prefetch off; per-layer counters on for layers %s.",
+                tuple(self.counted),
+            )
 
     @classmethod
     def create(
@@ -141,6 +195,7 @@ class Glm5NextHiSparsePrefetch:
         end_layer: int,
         model_top_k: int,
     ) -> Glm5NextHiSparsePrefetch | None:
+        global _ACTIVE
         spec = parse_hisparse_prefetch_spec(envs.VLLM_HISPARSE_PREFETCH)
         if spec is None:
             return None
@@ -165,17 +220,18 @@ class Glm5NextHiSparsePrefetch:
             )
             return None
 
-        sparse_layers = [
-            idx
-            for idx in range(start_layer, end_layer)
-            if _is_sparse_layer(layers[idx])
-        ]
+        sparse: dict[int, _Counted] = {}
+        for idx in range(start_layer, end_layer):
+            layer = _counted_layer(layers[idx])
+            if layer is not None:
+                sparse[idx] = layer
         targets: list[_Target] = []
-        for idx in sparse_layers:
+        for idx in sparse if spec.distance is not None else ():
+            assert spec.distance is not None
             source = idx - spec.distance
             if source < start_layer:
                 continue
-            if any(source < other < idx for other in sparse_layers):
+            if any(source < other < idx for other in sparse):
                 logger.warning_once(
                     "HiSparse prefetch skips layer %d: a sparse layer lies "
                     "between it and its source layer %d.",
@@ -186,17 +242,9 @@ class Glm5NextHiSparsePrefetch:
             attention = layers[idx].self_attn
             assert isinstance(attention, Glm5NextMLAAttention)
             wrapper = attention.mla_attn
-            mla = wrapper.mla_attn
-            cache = mla.hisparse_cache
-            indexer = attention.indexer
             rotary_emb = attention.indexer_rope_emb
             if (
-                cache is None
-                or not cache.runtime.is_group_leader
-                or cache.runtime.index_group.followers
-                or indexer is None
-                or indexer.topk_indices_buffer is None
-                or rotary_emb is None
+                rotary_emb is None
                 or wrapper.q_lora_rank is None
                 or wrapper.fused_qkv_a_proj is None
                 or wrapper.q_a_layernorm is None
@@ -207,38 +255,67 @@ class Glm5NextHiSparsePrefetch:
                     layer_idx=idx,
                     source_idx=source,
                     # d = 0 predicts before the target's own sublayer.
-                    after_source=spec.distance > 0 and source in sparse_layers,
+                    after_source=spec.distance > 0 and source in sparse,
                     wrapper=wrapper,
-                    indexer=indexer,
+                    indexer=sparse[idx].indexer,
                     rotary_emb=rotary_emb,
-                    mla_layer_name=mla.layer_name,
-                    cache=cache,
+                    mla_layer_name=sparse[idx].mla_layer_name,
+                    cache=sparse[idx].cache,
                     ready_event=torch.Event(),
                 )
             )
-        if not targets:
+        if spec.predict and not targets:
             logger.warning(
                 "VLLM_HISPARSE_PREFETCH=%s found no target layer.",
                 envs.VLLM_HISPARSE_PREFETCH,
             )
             return None
-        indexer = targets[0].indexer
-        top_k_pools = indexer.topk_tokens // indexer.index_kpool
-        num_pools = min(spec.num_pools(top_k_pools), indexer.max_pool_len)
-        if num_pools > 8192:
-            raise ValueError(
-                f"VLLM_HISPARSE_PREFETCH selects {num_pools} pools; the per-row "
-                "top-k kernel takes at most 8192."
-            )
+        counted = list(sparse.values()) if spec.diagnostics else []
+        if not targets and not counted:
+            return None
+        num_pools = 0
+        if targets:
+            indexer = targets[0].indexer
+            top_k_pools = indexer.topk_tokens // indexer.index_kpool
+            num_pools = min(spec.num_pools(top_k_pools), indexer.max_pool_len)
+            if num_pools > 8192:
+                raise ValueError(
+                    f"VLLM_HISPARSE_PREFETCH selects {num_pools} pools; the "
+                    "per-row top-k kernel takes at most 8192."
+                )
         device = torch.device(
             current_platform.device_type, torch.accelerator.current_device_index()
         )
-        return cls(vllm_config, spec, targets, num_pools, model_top_k, device)
+        prefetch = cls(
+            vllm_config, spec, targets, counted, num_pools, model_top_k, device
+        )
+        _ACTIVE = prefetch
+        while _PENDING_COUNTED:
+            prefetch.add_counted_layer(_PENDING_COUNTED.pop())
+        return prefetch
+
+    def add_counted_layer(self, layer: nn.Module) -> None:
+        """Count a layer that `Glm5NextModel` does not run (the MTP layer)."""
+        if not self.spec.diagnostics:
+            return
+        counted = _counted_layer(layer)
+        if counted is None:
+            return
+        self._add_counted(counted)
+        # Its decoder layer then calls the sublayer hooks.
+        layer.hisparse_prefetch = self
+        logger.info(
+            "HiSparse per-layer counters also count layer %d.", counted.layer_idx
+        )
+
+    def _add_counted(self, counted: _Counted) -> None:
+        self.counted[counted.layer_idx] = counted
+        counted.cache.runtime.index_group.enable_layer_diagnostics()
 
     def begin_forward(self) -> None:
         self._pending = None
         self._launched.clear()
-        self._diagnose.clear()
+        self._predicted.clear()
 
     def before_sublayer(
         self, layer_idx: int, hidden_states: torch.Tensor, positions: torch.Tensor
@@ -254,11 +331,11 @@ class Glm5NextHiSparsePrefetch:
             self._prefetch(target, hidden_states, positions)
 
     def after_sublayer(self, layer_idx: int) -> None:
-        # The recall of this layer's prefetch first: a pending prediction for
-        # a later layer reuses the scratch.
-        launch = self._diagnose.pop(layer_idx, None)
-        if launch is not None:
-            self._record_diagnostics(launch)
+        # Count this layer first: a pending prediction for a later layer
+        # reuses the scratch.
+        counted = self.counted.get(layer_idx)
+        if counted is not None:
+            self._count(counted, self._predicted.pop(layer_idx, None))
         pending = self._pending
         if pending is None or pending[0].source_idx != layer_idx:
             return
@@ -272,7 +349,7 @@ class Glm5NextHiSparsePrefetch:
         CUDA-graph capture valid even if that resolve did not run.
         """
         self._pending = None
-        self._diagnose.clear()
+        self._predicted.clear()
         if not self._launched:
             return
         compute_stream = torch.accelerator.current_stream()
@@ -280,30 +357,62 @@ class Glm5NextHiSparsePrefetch:
             compute_stream.wait_stream(copy_stream)
         self._launched.clear()
 
-    def _prefetch(
-        self, target: _Target, hidden_states: torch.Tensor, positions: torch.Tensor
-    ) -> None:
+    def _mark(self, layer_idx: int, phase: int) -> None:
+        if self.markers is not None:
+            launch_marker(self.markers, layer_idx, phase)
+
+    @staticmethod
+    def _decode_metadata(mla_layer_name: str, cache: HiSparseCacheHandle) -> Any:
+        """The layer's attention metadata if this forward is a pure decode step
+        that the layer resolves through HiSparse, else None."""
         if not is_forward_context_available():
-            return
+            return None
         forward_context = get_forward_context()
         # Piecewise graph segments cannot fork the copy stream across the
         # eager attention breaks.
         if forward_context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
-            return
+            return None
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
-            return
-        indexer = target.indexer
-        mla_metadata: Any = attn_metadata.get(target.mla_layer_name)
-        index_metadata = attn_metadata.get(indexer.k_cache.prefix)
-        cache = target.cache
+            return None
+        mla_metadata: Any = attn_metadata.get(mla_layer_name)
         runtime = cache.runtime
         if (
             mla_metadata is None
-            or not isinstance(index_metadata, DeepseekV32IndexerMetadata)
             or getattr(mla_metadata, "topk_start", 0) != 0
             or not is_hisparse_group_prefetch_batch(mla_metadata, runtime.max_swap_rows)
+            or cache.view is None
+            or cache.host_block_table is None
+            or runtime.cache_ops is None
+            or runtime.request_state_indices is None
         ):
+            return None
+        return mla_metadata
+
+    @staticmethod
+    def _request_rows(mla_metadata: Any, num_rows: int) -> torch.Tensor:
+        """Batch row of each of the first `num_rows` decode rows; -1 past the
+        step's tokens (CUDA-graph padding)."""
+        rows = mla_metadata.req_id_per_token[:num_rows].long()
+        valid = (
+            torch.arange(num_rows, device=rows.device)
+            < mla_metadata.query_start_loc[-1:]
+        )
+        return torch.where(valid, rows, -1)
+
+    def _prefetch(
+        self, target: _Target, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        cache = target.cache
+        runtime = cache.runtime
+        mla_metadata = self._decode_metadata(target.mla_layer_name, cache)
+        if mla_metadata is None:
+            return
+        indexer = target.indexer
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        index_metadata = attn_metadata.get(indexer.k_cache.prefix)
+        if not isinstance(index_metadata, DeepseekV32IndexerMetadata):
             return
         decode = index_metadata.decode
         if index_metadata.num_prefills or decode is None or decode.requires_padding:
@@ -312,7 +421,9 @@ class Glm5NextHiSparsePrefetch:
         num_requests = decode.decode_lens.shape[0]
         if num_requests == 0 or num_tokens % num_requests:
             return
-        width = self.scratch.predicted.shape[1]
+        scratch = self.scratch
+        assert scratch is not None
+        width = scratch.predicted.shape[1]
         if self.spec.all_rows:
             # One request's positions bound its union in the resolver.
             predicted_rows = num_tokens
@@ -322,12 +433,8 @@ class Glm5NextHiSparsePrefetch:
             positions_per_request = width
         if (
             positions_per_request > self.max_union_rows
-            or predicted_rows > self.scratch.predicted.shape[0]
+            or predicted_rows > scratch.predicted.shape[0]
             or num_tokens > hidden_states.shape[0]
-            or cache.view is None
-            or cache.host_block_table is None
-            or runtime.cache_ops is None
-            or runtime.request_state_indices is None
         ):
             return
 
@@ -337,6 +444,7 @@ class Glm5NextHiSparsePrefetch:
             # has already waited for its stream, so this wait costs no time;
             # it guards the scratch if that target's own resolve did not run.
             compute_stream.wait_stream(self._launched[-1])
+        self._mark(target.layer_idx, MARK_PREDICTOR_START)
         wrapper = target.wrapper
         assert wrapper.fused_qkv_a_proj is not None
         assert wrapper.q_a_layernorm is not None
@@ -348,8 +456,8 @@ class Glm5NextHiSparsePrefetch:
         q_fp8, weights = indexer.prefetch_query(
             hidden_states, q_c, positions, target.rotary_emb
         )
-        predicted = self.scratch.predicted
-        num_requests, rows_per_request = self._predict_topk(
+        predicted = scratch.predicted
+        num_requests, _ = self._predict_topk(
             q_fp8,
             weights,
             positions,
@@ -364,7 +472,13 @@ class Glm5NextHiSparsePrefetch:
             logits_dtype=indexer.indexer_op.logits_dtype,
             first_row_only=not self.spec.all_rows,
         )
+        self._mark(target.layer_idx, MARK_PREDICTOR_END)
         target.ready_event.record(compute_stream)
+        copy_stream = runtime.index_group.copy_stream
+        if self.markers is not None:
+            copy_stream.wait_event(target.ready_event)
+            with copy_stream:
+                self._mark(target.layer_idx, MARK_PREFETCH_START)
         if self.spec.all_rows:
             # The layer's own resolve layout: rows grouped by request, padded
             # rows past the batch's tokens masked.
@@ -374,7 +488,7 @@ class Glm5NextHiSparsePrefetch:
                 request_ids=mla_metadata.req_id_per_token,
                 block_table=cache.host_block_table,
                 block_size=mla_metadata.block_size,
-                scratch=self.scratch,
+                scratch=scratch,
                 ready_event=target.ready_event,
                 max_union_rows=self.max_union_rows,
                 num_valid_rows=mla_metadata.query_start_loc[-1:],
@@ -383,43 +497,54 @@ class Glm5NextHiSparsePrefetch:
             runtime.prefetch_predicted_rows(
                 device_handle=cache,
                 predicted_indices=predicted[:num_requests],
-                request_ids=self.scratch.request_ids,
+                request_ids=scratch.request_ids,
                 block_table=cache.host_block_table,
                 block_size=mla_metadata.block_size,
-                scratch=self.scratch,
+                scratch=scratch,
                 ready_event=target.ready_event,
                 max_union_rows=self.max_union_rows,
             )
-        self._launched.append(runtime.index_group.copy_stream)
-        if self.spec.diagnostics:
-            self._diagnose[target.layer_idx] = _Launch(
-                target, num_requests, rows_per_request, mla_metadata.block_size
-            )
+        if self.markers is not None:
+            with copy_stream:
+                self._mark(target.layer_idx, MARK_PREFETCH_END)
+        self._launched.append(copy_stream)
+        if self.spec.diagnostics and target.layer_idx in self.counted:
+            if self.spec.all_rows:
+                request_rows = self._request_rows(mla_metadata, num_tokens)
+                self._predicted[target.layer_idx] = PredictedRows(
+                    predicted[:num_tokens],
+                    request_rows,
+                    first_rows_of_requests(request_rows),
+                    scratch,
+                )
+            else:
+                request_rows = scratch.request_ids[:num_requests].long()
+                self._predicted[target.layer_idx] = PredictedRows(
+                    predicted[:num_requests],
+                    request_rows,
+                    torch.ones_like(request_rows, dtype=torch.bool),
+                    scratch,
+                )
 
-    def _record_diagnostics(self, launch: _Launch) -> None:
-        """Count this step's recall after the target's attention (compute
-        stream): its exact top-k and swap plan are final, and the scratch
-        still holds its prediction."""
-        target = launch.target
-        num_requests = launch.num_requests
-        rows_per_request = launch.rows_per_request
-        num_rows = num_requests * rows_per_request
-        exact = target.indexer.topk_indices_buffer
+    def _count(self, counted: _Counted, predicted: PredictedRows | None) -> None:
+        """Add this layer forward to the layer's counters (compute stream,
+        after its attention)."""
+        cache = counted.cache
+        mla_metadata = self._decode_metadata(counted.mla_layer_name, cache)
+        if mla_metadata is None:
+            return
+        num_rows = mla_metadata.num_decode_tokens
+        if num_rows == 0 or num_rows > cache.runtime.max_swap_rows:
+            return
+        exact = counted.indexer.topk_indices_buffer
         assert exact is not None
-        predicted = self.scratch.predicted
-        if self.spec.all_rows:
-            rows = predicted[:num_rows]
-            predicted_first = rows[::rows_per_request]
-            predicted_requests = rows.reshape(num_requests, -1)
-        else:
-            predicted_first = predicted[:num_requests]
-            predicted_requests = predicted_first
-        accumulate_prefetch_diagnostics(
-            target.cache.runtime,
-            target.cache,
-            exact_first_rows=exact[:num_rows:rows_per_request],
-            predicted_first_rows=predicted_first,
-            predicted_requests=predicted_requests,
-            rows_per_request=rows_per_request,
-            block_size=launch.block_size,
+        self._mark(counted.layer_idx, MARK_DIAG_START)
+        accumulate_layer_diagnostics(
+            cache.runtime,
+            cache,
+            exact_logical=exact[:num_rows],
+            request_rows=self._request_rows(mla_metadata, num_rows),
+            block_size=mla_metadata.block_size,
+            predicted=predicted,
         )
+        self._mark(counted.layer_idx, MARK_DIAG_END)
