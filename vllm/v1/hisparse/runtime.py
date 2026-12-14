@@ -658,28 +658,12 @@ class HiSparseIndexGroup:
         # Predictive prefetch counters (hits, misses), only when it is enabled.
         self.prefetch_stats: torch.Tensor | None = None
         self.prefetch_stats_host: torch.Tensor | None = None
-        # Cumulative per-layer counters (see accumulate_layer_diagnostics),
-        # only with VLLM_HISPARSE_PREFETCH=...:diag.
-        self.prefetch_diag: torch.Tensor | None = None
-        self.prefetch_diag_host: torch.Tensor | None = None
 
     def enable_prefetch_stats(self) -> None:
         if self.prefetch_stats is None:
             self.prefetch_stats = torch.zeros_like(self.swap_stats)
             self.prefetch_stats_host = torch.empty(
                 2, dtype=self.swap_stats.dtype, device="cpu", pin_memory=True
-            )
-
-    def enable_layer_diagnostics(self) -> None:
-        if self.prefetch_diag is None:
-            from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
-
-            num_fields = len(PREFETCH_DIAG_FIELDS)
-            self.prefetch_diag = torch.zeros(
-                num_fields, dtype=torch.int64, device=self.swap_stats.device
-            )
-            self.prefetch_diag_host = torch.empty(
-                num_fields, dtype=torch.int64, device="cpu", pin_memory=True
             )
 
 
@@ -739,9 +723,29 @@ class HiSparseRuntime:
             index_group.followers.append(self)
         self.index_group = index_group
         index_group.stats_row_bytes += row_bytes
+        # Cumulative counters of this layer (see layer_diagnostics), only with
+        # VLLM_HISPARSE_PREFETCH=...:diag.
+        self.prefetch_diag: torch.Tensor | None = None
+        self.prefetch_diag_host: torch.Tensor | None = None
 
         self.eager_host_mirror = config.eager_host_mirror
         self._reset_binding_state()
+
+    @property
+    def row_bytes(self) -> int:
+        return self.row_width * self.kv_dtype.itemsize
+
+    def enable_layer_diagnostics(self) -> None:
+        if self.prefetch_diag is None:
+            from vllm.v1.hisparse.prefetch import PREFETCH_DIAG_FIELDS
+
+            num_fields = len(PREFETCH_DIAG_FIELDS)
+            self.prefetch_diag = torch.zeros(
+                num_fields, dtype=torch.int64, device=self.device
+            )
+            self.prefetch_diag_host = torch.empty(
+                num_fields, dtype=torch.int64, device="cpu", pin_memory=True
+            )
 
     @property
     def host_cache(self) -> torch.Tensor:
@@ -1127,9 +1131,10 @@ class HiSparseRuntime:
         stream, after `ready_event`, but writes its plan into `scratch`: the
         layer's own resolve later on the same stream finds these rows as hits
         and copies only the rest. Rows only change residency, never the
-        attention inputs.
+        attention inputs. The group's layers share the slot map, so every
+        layer of the group gets the rows, like a staged group swap.
         """
-        assert self.is_group_leader and not self.index_group.followers
+        assert self.is_group_leader
         num_rows, width = predicted_indices.shape
         hot = self.hot
         assert hot.block_size == block_size
@@ -1169,13 +1174,14 @@ class HiSparseRuntime:
                 device_handle.view.block_size if device_handle.view is not None else 0,
                 num_valid_rows,
             )
-            self.cache_ops.hisparse_gather_compact(
-                self.host_cache,
-                hot.cache,
-                swap_host_physical_rows,
-                swap_device_physical_rows,
-                swap_counts,
-            )
+            for runtime in (self, *group.followers):
+                self.cache_ops.hisparse_gather_compact(
+                    runtime.host_cache,
+                    runtime.hot.cache,
+                    swap_host_physical_rows,
+                    swap_device_physical_rows,
+                    swap_counts,
+                )
 
 
 class HiSparseSlotInvalidator:
