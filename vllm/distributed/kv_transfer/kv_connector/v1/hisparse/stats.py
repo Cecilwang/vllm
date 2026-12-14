@@ -52,6 +52,19 @@ class HiSparseKVConnectorStats(KVConnectorStats):
         self.data["cache_misses"].append(misses)
         self.data["host_to_device_bytes"].append(host_to_device_bytes)
 
+    def record_prefetch_snapshot(
+        self, copied: int, resident: int, host_to_device_bytes: int
+    ) -> None:
+        """Predicted rows that the prefetch copied or found already resident.
+
+        Cache hits and misses keep counting the exact top-k only; the
+        prefetch copies add to the host-to-device bytes. The keys exist only
+        when the prefetch is on.
+        """
+        self.data.setdefault("prefetch_copied_rows", []).append(copied)
+        self.data.setdefault("prefetch_resident_rows", []).append(resident)
+        self.data["host_to_device_bytes"].append(host_to_device_bytes)
+
     def record_host_usage(self, usage: float, pending_page_transfers: int) -> None:
         self.data["host_cache_usage_perc"].append(usage)
         self.data["pending_page_transfers"].append(pending_page_transfers)
@@ -65,7 +78,7 @@ class HiSparseKVConnectorStats(KVConnectorStats):
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                accumulator = self.data.setdefault(k, [])
                 assert isinstance(accumulator, list)
                 if k in _HISPARSE_LEVEL_KEYS:
                     accumulator.extend(v[-1:])
@@ -83,6 +96,13 @@ class HiSparseKVConnectorStats(KVConnectorStats):
         if self.data["host_cache_usage_perc"]:
             usage = self.data["host_cache_usage_perc"][-1]
             reduced["HiSparse host KV cache usage %"] = round(100 * usage, 1)
+        if "prefetch_copied_rows" in self.data:
+            reduced["HiSparse prefetch copied rows"] = sum(
+                self.data["prefetch_copied_rows"]
+            )
+            reduced["HiSparse prefetch resident rows"] = sum(
+                self.data.get("prefetch_resident_rows", [])
+            )
         return reduced
 
     def is_empty(self) -> bool:
