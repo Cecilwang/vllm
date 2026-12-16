@@ -460,6 +460,19 @@ def test_placement_waits_for_the_host_synced_prefix():
     assert "a" not in placement._cursors
 
 
+def test_placement_demotes_one_page_in_k():
+    placement = HiSparseSSDPlacement(
+        _config(keep_first_pages=0, keep_recent_pages=0, demote_every_pages=3)
+    )
+    coordinator = _coordinator({"a": list(range(1, 15))}, {"a": 14})
+    demoted, _, _ = placement.take_step(coordinator, ["a"], [])
+    # Pages 0..11 qualify (14 - ACTIVE_TAIL_PAGES); every third goes.
+    assert demoted == (1, 4, 7, 10)
+    assert placement.take_step(coordinator, ["a"], [])[0] == ()
+    with pytest.raises(ValueError, match="demote_every_pages"):
+        _config(demote_every_pages=0)
+
+
 def test_placement_skips_pages_already_on_ssd():
     """A request that hits a host prefix on SSD reuses those pages."""
     placement = HiSparseSSDPlacement(_config(keep_first_pages=0, keep_recent_pages=0))

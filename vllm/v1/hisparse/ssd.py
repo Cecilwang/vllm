@@ -106,6 +106,9 @@ class HiSparseSSDConfig:
     """Placement: pages this close to the active tail stay on the host only."""
     max_demotions_per_step: int = 64
     """Placement: pages sent to SSD per scheduler step."""
+    demote_every_pages: int = 1
+    """Placement: send one in this many qualifying pages (by page index) to
+    SSD, to set the share of decode reads that go to SSD."""
     write_mb_per_s: float = 256.0
     """Page writes are paced to this rate, so they take less read IOPS."""
 
@@ -126,7 +129,12 @@ class HiSparseSSDConfig:
             raise ValueError(
                 "HiSparse SSD read_alignment must be a power of two >= 512"
             )
-        for name in ("read_window_rows", "staging_rows", "max_demotions_per_step"):
+        for name in (
+            "read_window_rows",
+            "staging_rows",
+            "max_demotions_per_step",
+            "demote_every_pages",
+        ):
             if getattr(config, name) <= 0:
                 raise ValueError(f"HiSparse SSD {name} must be positive")
         for name in ("keep_first_pages", "keep_recent_pages"):
@@ -754,7 +762,8 @@ class HiSparseSSDPlacement:
             while page < end and budget > 0:
                 block_id = host_blocks[page].block_id
                 if (
-                    block_id > 0
+                    page % config.demote_every_pages == 0
+                    and block_id > 0
                     and block_id not in self._pending
                     and block_id not in self.resident
                 ):
