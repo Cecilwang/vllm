@@ -9,12 +9,16 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
+
+logger = init_logger(__name__)
 
 
 class HiSparseBackend:
@@ -106,7 +110,7 @@ class CUDAHiSparseBackend(HiSparseBackend):
         unpin_tensor(tensor)
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
-        return torch.ops._C_cache_ops
+        return _cuda_cache_ops()
 
     def create_ipc_event(self) -> Any:
         return torch.cuda.Event(interprocess=True)
@@ -138,6 +142,45 @@ class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
     """
 
     supports_shared_host_pool = False
+
+
+_GATHER_OPS = ("hisparse_gather_plan", "hisparse_gather_compact")
+
+
+class _GatherOpsOverride:
+    """The gather ops of VLLM_HISPARSE_GATHER_LIB; every other op from
+    torch.ops._C_cache_ops."""
+
+    def __init__(self, gather_ops: Any) -> None:
+        self._gather_ops = gather_ops
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _GATHER_OPS:
+            return getattr(self._gather_ops, name)
+        return getattr(torch.ops._C_cache_ops, name)
+
+
+@cache
+def _cuda_cache_ops() -> Any:
+    """Experiment only (AIA-4483, not for upstream): with
+    VLLM_HISPARSE_GATHER_LIB and VLLM_HISPARSE_GATHER_NS set, run
+    hisparse_gather_plan and hisparse_gather_compact from that library (built
+    from this branch's csrc/hisparse_kernels.cu for a prebuilt image whose _C
+    has other kernels)."""
+    lib, ns = envs.VLLM_HISPARSE_GATHER_LIB, envs.VLLM_HISPARSE_GATHER_NS
+    if lib is None and ns is None:
+        return torch.ops._C_cache_ops
+    if lib is None or ns is None:
+        raise RuntimeError(
+            "VLLM_HISPARSE_GATHER_LIB and VLLM_HISPARSE_GATHER_NS must be set "
+            "together."
+        )
+    torch.ops.load_library(lib)
+    gather_ops = getattr(torch.ops, ns)
+    for name in _GATHER_OPS:
+        getattr(gather_ops, name)
+    logger.info("HiSparse: %s from torch.ops.%s (%s).", _GATHER_OPS, ns, lib)
+    return _GatherOpsOverride(gather_ops)
 
 
 def get_hisparse_backend() -> HiSparseBackend:

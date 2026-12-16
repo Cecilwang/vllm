@@ -232,6 +232,8 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_DSV41_EXPERT_COUNTS: str = ""
+    VLLM_HISPARSE_GATHER_LIB: str | None = None
+    VLLM_HISPARSE_GATHER_NS: str | None = None
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1816,6 +1818,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # planner `python -m vllm.models.deepseek_v41.amd.expert_placement_plan`.
     # Empty: nothing is counted.
     "VLLM_DSV41_EXPERT_COUNTS": lambda: os.getenv("VLLM_DSV41_EXPERT_COUNTS", ""),
+    # Experiment only (AIA-4483, not for upstream): a library with
+    # hisparse_gather_plan and hisparse_gather_compact in the stock schemas,
+    # and its torch.ops namespace. Unset uses torch.ops._C_cache_ops.
+    "VLLM_HISPARSE_GATHER_LIB": lambda: os.getenv("VLLM_HISPARSE_GATHER_LIB") or None,
+    "VLLM_HISPARSE_GATHER_NS": lambda: os.getenv("VLLM_HISPARSE_GATHER_NS") or None,
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
@@ -2617,6 +2624,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         # Capture warmup frequency does not change the compiled model.
         "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME",
+        # HiSparse gather ops library: custom ops called at run time.
+        "VLLM_HISPARSE_GATHER_LIB",
+        "VLLM_HISPARSE_GATHER_NS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
