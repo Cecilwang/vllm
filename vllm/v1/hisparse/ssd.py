@@ -57,7 +57,12 @@ SSD_STAT_NAMES = (
     "ssd_read_bytes",  # bytes per layer
     "ssd_overflow_entries",  # entries left to the host copy: staging full
     "ssd_plans",
+    # Order-free hash of every swap entry (request row, host row). TP ranks
+    # with the same swap plans report the same value.
+    "swap_entry_hash",
 )
+# Odd 64-bit multiplier for swap_entry_hash (wraps in int64).
+_HASH_MULTIPLIER = -7046029254386353131  # 0x9E3779B97F4A7C15
 
 
 @dataclass(frozen=True)
@@ -235,7 +240,8 @@ class HiSparseSSDReadPlan:
         self.stats = torch.zeros(len(SSD_STAT_NAMES), **i64)
         self._columns = torch.arange(top_k, **i64)
         self._run_index = torch.arange(staging_slots + 1, **i64)
-        self._row_base = torch.arange(max_rows, **i64)[:, None] * top_k
+        self._row_index = torch.arange(max_rows, **i64)
+        self._row_base = self._row_index[:, None] * top_k
         self._sink = torch.full((1,), -1, **i64)
         # Rows of the step the plan was last made for (one per decode step).
         self.planned_rows: slice | None = None
@@ -278,6 +284,12 @@ class HiSparseSSDReadPlan:
 
         valid = self._columns[None, :] < counts[:, None]
         rows = host_rows.long()
+        entry_hash = torch.where(
+            valid,
+            (rows * self.max_rows + self._row_index[:num_rows, None])
+            * _HASH_MULTIPLIER,
+            0,
+        ).sum()
         blocks = torch.where(valid, rows // block_size, 0).clamp_(
             0, resident.numel() - 1
         )
@@ -366,6 +378,7 @@ class HiSparseSSDReadPlan:
                     self.run_bytes.sum(),
                     (on_ssd & ~served).sum(),
                     torch.ones_like(num_runs),
+                    entry_hash,
                 )
             )
         )

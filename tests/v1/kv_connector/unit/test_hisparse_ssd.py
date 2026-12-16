@@ -279,6 +279,28 @@ def test_plan_reads_match_host_rows(tmp_path, alignment, window, seed):
     assert stats["ssd_entries"] == on_ssd == stats["ssd_served_entries"]
     assert stats["ssd_overflow_entries"] == 0
     assert stats["ssd_reads"] == int(plan.io_count.item()) <= stats["ssd_unique_rows"]
+    # The entry hash does not depend on the order of a row's entries.
+    shuffled = HiSparseSSDReadPlan(
+        pool.geometry,
+        max_rows=8,
+        top_k=top_k,
+        staging_slots=4096,
+        read_window_rows=window,
+        device="cpu",
+    )
+    order = np.stack([generator.permutation(top_k) for _ in range(num_rows)])
+    for r in range(num_rows):
+        n = counts[r]
+        keep = order[r][order[r] < n]
+        host[r, :n], device[r, :n] = host[r, keep], device[r, keep]
+    shuffled.plan(
+        torch.from_numpy(host),
+        torch.from_numpy(device),
+        torch.from_numpy(counts.copy()),
+        torch.from_numpy(resident),
+    )
+    hash_index = SSD_STAT_NAMES.index("swap_entry_hash")
+    assert int(shuffled.stats[hash_index]) == stats["swap_entry_hash"] != 0
     # The host list keeps only rows of pages that are not on SSD.
     for r in range(num_rows):
         for i in range(int(counts_t[r])):
