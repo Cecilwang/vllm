@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import numpy as np
 import psutil
 import torch
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
@@ -582,6 +584,192 @@ def build_hisparse_prefill_staging_plan(
     )
 
 
+@functools.cache
+def _gather_launch_kwargs() -> tuple[dict[str, int], dict[str, int]]:
+    """`hisparse_gather_compact` launch arguments for (critical, background)
+    gathers. Critical: the compute stream waits for the gather right away (a
+    group leader's own gather in _resolve_and_stage_group, a layer that
+    stages its own gather in _stage_this_layer). Background: follower gathers
+    that the leader queues ahead of their layers. Per class,
+    VLLM_HISPARSE_GATHER_{CRITICAL,BACKGROUND}_{TARGET_BLOCKS,BLOCK_SIZE}
+    override VLLM_HISPARSE_GATHER_{TARGET_BLOCKS,BLOCK_SIZE}; an empty dict
+    keeps the kernel defaults."""
+
+    def read(gather_class: str) -> dict[str, int]:
+        kwargs = {}
+        for key, name in (
+            ("target_blocks", "TARGET_BLOCKS"),
+            ("block_size", "BLOCK_SIZE"),
+        ):
+            value = getattr(envs, f"VLLM_HISPARSE_GATHER_{gather_class}_{name}")
+            if value is None:
+                value = getattr(envs, f"VLLM_HISPARSE_GATHER_{name}")
+            if value is not None:
+                kwargs[key] = value
+        return kwargs
+
+    critical, background = read("CRITICAL"), read("BACKGROUND")
+    if critical or background:
+        logger.info(
+            "HiSparse gather launch arguments: critical %s, background %s.",
+            critical or "kernel defaults",
+            background or "kernel defaults",
+        )
+    return critical, background
+
+
+@functools.cache
+def _gather_compact_override() -> Any | None:
+    """Experiment shim (AIA-4483 e12, not for upstream): with
+    VLLM_HISPARSE_GATHER_LIB and VLLM_HISPARSE_GATHER_NS set, load that
+    library once per process and return its
+    torch.ops.<NS>.hisparse_gather_compact (an op with the target_blocks /
+    block_size arguments, built outside vLLM for a prebuilt image); None
+    (the backend's op) when both are unset. Raises at startup when the
+    library or op is missing, or when launch arguments are set for an op
+    without them. Logs the op, namespace and launch arguments once."""
+    lib = envs.VLLM_HISPARSE_GATHER_LIB
+    ns = envs.VLLM_HISPARSE_GATHER_NS
+    critical, background = _gather_launch_kwargs()
+    launch = (
+        f"critical {critical or 'kernel defaults'}, "
+        f"background {background or 'kernel defaults'}"
+    )
+    if lib is None and ns is None:
+        if critical or background:
+            stock = getattr(torch.ops._C_cache_ops, "hisparse_gather_compact", None)
+            if stock is not None and "target_blocks" not in str(stock.default._schema):
+                raise RuntimeError(
+                    "The VLLM_HISPARSE_GATHER_*TARGET_BLOCKS / *BLOCK_SIZE knobs "
+                    "need a hisparse_gather_compact with launch arguments; this "
+                    "build's torch.ops._C_cache_ops op has none. Set "
+                    "VLLM_HISPARSE_GATHER_LIB and VLLM_HISPARSE_GATHER_NS."
+                )
+        logger.info(
+            "HiSparse gather: the backend's hisparse_gather_compact, launch "
+            "arguments %s.",
+            launch,
+        )
+        return None
+    if lib is None or ns is None:
+        raise RuntimeError(
+            "VLLM_HISPARSE_GATHER_LIB and VLLM_HISPARSE_GATHER_NS must be set together."
+        )
+    try:
+        torch.ops.load_library(lib)
+        op = getattr(torch.ops, ns).hisparse_gather_compact
+        schema = str(op.default._schema)
+    except Exception as exc:
+        raise RuntimeError(
+            f"HiSparse gather: cannot load torch.ops.{ns}.hisparse_gather_compact "
+            f"from VLLM_HISPARSE_GATHER_LIB={lib!r}: {exc}"
+        ) from exc
+    if "target_blocks" not in schema or "block_size" not in schema:
+        raise RuntimeError(
+            f"HiSparse gather: torch.ops.{ns}.hisparse_gather_compact has no "
+            f"launch arguments: {schema}"
+        )
+    logger.info(
+        "HiSparse gather: torch.ops.%s.hisparse_gather_compact from %s, launch "
+        "arguments %s; loaded libraries %s.",
+        ns,
+        lib,
+        launch,
+        _loaded_cuda_libraries(),
+    )
+    return op
+
+
+def _tensor_facts(t: torch.Tensor) -> dict:
+    return {
+        "device": str(t.device),
+        "dtype": str(t.dtype),
+        "shape": tuple(t.shape),
+        "stride": t.stride(),
+        "storage_offset": t.storage_offset(),
+        "data_ptr": hex(t.data_ptr()),
+    }
+
+
+class _GatherCheck:
+    """State of VLLM_HISPARSE_GATHER_CHECK (AIA-4483 shim): the number of
+    eager gathers with rows to copy that are still to be checked, and a
+    summary that each worker logs once."""
+
+    def __init__(self) -> None:
+        self.left: int | None = None
+        self.checked = 0
+        self.mismatched = 0
+        self.first_mismatch: dict | None = None
+
+    def wanted(self) -> bool:
+        if self.left is None:
+            self.left = envs.VLLM_HISPARSE_GATHER_CHECK
+        return self.left > 0
+
+    def record(self, facts: dict) -> None:
+        self.left = (self.left or 0) - 1
+        self.checked += 1
+        if self.checked == 1:
+            logger.info("HiSparse gather check: first checked call %s.", facts)
+        if any(
+            facts[key]
+            for key in (
+                "rows_not_host_after_stream_sync",
+                "rows_not_stock_after_stream_sync",
+                "rows_not_host_after_all_device_sync",
+                "rows_not_stock_after_all_device_sync",
+            )
+        ):
+            self.mismatched += 1
+            if self.first_mismatch is None:
+                self.first_mismatch = facts
+                logger.warning("HiSparse gather check: first mismatch %s.", facts)
+        if self.left == 0:
+            logger.info(
+                "HiSparse gather check done: %d calls, %d with rows that differ "
+                "from the host rows or the stock op; last call %s; loaded "
+                "libraries %s.",
+                self.checked,
+                self.mismatched,
+                facts,
+                _loaded_cuda_libraries(),
+            )
+
+    def disable(self, reason: str) -> None:
+        self.left = 0
+        logger.warning(
+            "HiSparse gather check stopped after %d calls (%d mismatched): %s.",
+            self.checked,
+            self.mismatched,
+            reason,
+        )
+
+
+_GATHER_CHECK = _GatherCheck()
+# Plan entries compared per checked call (rows of the KV width; GLM-5.3
+# bf16: 1,152 B, so about 9.4 MB per buffer).
+_CHECK_MAX_ENTRIES = 8192
+
+
+def _loaded_cuda_libraries() -> list[str]:
+    """Paths of the CUDA runtime, c10/torch CUDA and gather libraries mapped
+    into this process (one entry per file)."""
+    names = (
+        "libcudart",
+        "libc10_cuda",
+        "libtorch_cuda",
+        "_C_stable_libtorch",
+        "hisparse_tune",
+    )
+    try:
+        with open("/proc/self/maps") as maps:
+            paths = {line.split()[-1] for line in maps if any(n in line for n in names)}
+    except OSError:
+        return []
+    return sorted(paths)
+
+
 def _has_hisparse_ops() -> bool:
     try:
         get_hisparse_backend().check_available()
@@ -679,6 +867,8 @@ class HiSparseRuntime:
     ) -> None:
         self.backend = get_hisparse_backend()
         self.backend.check_available()
+        # AIA-4483 e12 shim: an externally built gather op, or None.
+        self._gather_compact_override = _gather_compact_override()
         self.max_num_reqs = max_num_reqs
         self.row_width = row_width
         self.kv_dtype = kv_dtype
@@ -957,16 +1147,132 @@ class HiSparseRuntime:
             num_valid_rows,
         )
 
-    def _swap_rows(self, shared_rows: slice) -> None:
+    def _swap_rows(self, shared_rows: slice, *, critical: bool) -> None:
+        """Gather this layer's swap rows; `critical` when the compute stream
+        waits for them right away (see _gather_launch_kwargs)."""
         hot = self.hot
         shared = self.index_group.shared_topk
-        self.cache_ops.hisparse_gather_compact(
+        args = (
             self.host_cache,
             hot.cache,
             shared.swap_host_physical_rows[shared_rows],
             shared.swap_device_physical_rows[shared_rows],
             shared.swap_counts[shared_rows],
         )
+        launch = _gather_launch_kwargs()[0 if critical else 1]
+        if self._gather_compact_override is None:
+            self.cache_ops.hisparse_gather_compact(*args, **launch)
+        elif _GATHER_CHECK.wanted():
+            self._checked_gather(args, launch)
+        else:
+            self._gather_compact_override(*args, **launch)
+
+    def _checked_gather(self, args: tuple[torch.Tensor, ...], launch: dict) -> None:
+        """AIA-4483 shim, VLLM_HISPARSE_GATHER_CHECK: outside graph capture
+        and for plans with rows to copy, run the override op into the hot
+        cache and check up to _CHECK_MAX_ENTRIES of the rows it writes
+        against (a) the host rows (zeros past the host pool) and (b) the
+        backend's (stock) op run into a small scratch cache, first after
+        syncing the current stream, then after syncing every device. Memory
+        is bounded by the entry cap; on OOM the check turns itself off."""
+        if torch.cuda.is_current_stream_capturing():
+            self._gather_compact_override(*args, **launch)
+            return
+        host_cache, hot_cache, src_rows, dst_rows, counts = args
+        if int(counts.sum()) <= 0:
+            self._gather_compact_override(*args, **launch)
+            return
+        stream = torch.cuda.current_stream()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record(stream)
+        self._gather_compact_override(*args, **launch)
+        end.record(stream)
+        busy_after_launch = not stream.query()
+        try:
+            facts = self._compare_written_rows(args)
+        except torch.OutOfMemoryError as exc:
+            _GATHER_CHECK.disable(f"out of memory in the check: {exc}")
+            return
+        stream.synchronize()
+        facts.update(
+            {
+                "launch": launch,
+                "override_ms_on_current_stream": start.elapsed_time(end),
+                "stream_busy_after_launch": busy_after_launch,
+                "current_device": torch.accelerator.current_device_index(),
+                "current_stream": (str(stream.device), hex(stream.cuda_stream)),
+                "host_cache": _tensor_facts(host_cache),
+                "hot_cache": _tensor_facts(hot_cache),
+                "plan": _tensor_facts(src_rows),
+            }
+        )
+        _GATHER_CHECK.record(facts)
+
+    def _compare_written_rows(self, args: tuple[torch.Tensor, ...]) -> dict:
+        """The plan entries the gather writes (row r: the first counts[r]
+        columns with src >= 0 and 0 <= dst < hot rows; slots written twice
+        dropped), capped at _CHECK_MAX_ENTRIES in plan order, compared with
+        the host rows and with the stock op's copy into a scratch cache."""
+        host_cache, hot_cache, src_rows, dst_rows, counts = args
+        num_rows, width = src_rows.shape
+        block = hot_cache.shape[1]
+        hot_rows = hot_cache.shape[0] * block
+        columns = torch.arange(width, device=src_rows.device)
+        active = columns[None, :] < counts[:num_rows].clamp(0, width)[:, None]
+        src, dst = src_rows[active].long(), dst_rows[active].long()
+        valid = (src >= 0) & (dst >= 0) & (dst < hot_rows)
+        src, dst = src[valid], dst[valid]
+        entries = int(dst.numel())
+        _, inverse, occurrences = torch.unique(
+            dst, return_inverse=True, return_counts=True
+        )
+        single = occurrences[inverse] == 1
+        src, dst = src[single][:_CHECK_MAX_ENTRIES], dst[single][:_CHECK_MAX_ENTRIES]
+        compared = int(dst.numel())
+        # Expected bytes: the host rows, zeros for rows past the host pool.
+        src_cpu = src.cpu()
+        in_host = src_cpu < host_cache.shape[0]
+        expected = torch.zeros((compared, host_cache.shape[1]), dtype=host_cache.dtype)
+        expected[in_host] = host_cache.index_select(0, src_cpu[in_host])
+        expected = expected.to(hot_cache.device).view(torch.uint8)
+        # The stock op into a compact scratch cache: same source rows, slots
+        # 0..compared-1, one plan row.
+        scratch = torch.zeros(
+            ((compared + block - 1) // block, block, hot_cache.shape[2]),
+            dtype=hot_cache.dtype,
+            device=hot_cache.device,
+        )
+        self.cache_ops.hisparse_gather_compact(
+            host_cache,
+            scratch,
+            src.to(torch.int32)[None, :].contiguous(),
+            torch.arange(compared, dtype=torch.int32, device=dst.device)[None, :],
+            torch.tensor([compared], dtype=torch.int32, device=dst.device),
+        )
+        stock = scratch.view(-1, hot_cache.shape[2])[:compared]
+
+        def mismatches() -> tuple[int, int]:
+            got = hot_cache[dst // block, dst % block].contiguous().view(torch.uint8)
+            return (
+                int((got != expected).any(dim=-1).sum()),
+                int((got != stock.contiguous().view(torch.uint8)).any(dim=-1).sum()),
+            )
+
+        torch.cuda.current_stream().synchronize()
+        host_stream, stock_stream = mismatches()
+        for device in range(torch.accelerator.device_count()):
+            torch.accelerator.synchronize(device)
+        host_all, stock_all = mismatches()
+        return {
+            "plan_rows": tuple(src_rows.shape),
+            "entries_written": entries,
+            "entries_compared": compared,
+            "rows_not_host_after_stream_sync": host_stream,
+            "rows_not_stock_after_stream_sync": stock_stream,
+            "rows_not_host_after_all_device_sync": host_all,
+            "rows_not_stock_after_all_device_sync": stock_all,
+        }
 
     def _resolve_and_stage_group(
         self,
@@ -1005,7 +1311,9 @@ class HiSparseRuntime:
             if device_handle.prefetch_decode_group:
                 runtimes.extend(group.followers)
             for runtime in runtimes:
-                runtime._swap_rows(shared_rows)
+                # The leader's attention waits for its own rows right after
+                # this call; followers wait at their own layers.
+                runtime._swap_rows(shared_rows, critical=runtime is self)
                 if runtime._layer_ready_event is None:
                     runtime._layer_ready_event = torch.Event()
                 runtime._layer_ready_event.record(group.copy_stream)
@@ -1016,7 +1324,8 @@ class HiSparseRuntime:
         compute_stream = torch.accelerator.current_stream()
         group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
-            self._swap_rows(shared_rows)
+            # resolve_residency waits for this gather right after the call.
+            self._swap_rows(shared_rows, critical=True)
             if self._layer_ready_event is None:
                 self._layer_ready_event = torch.Event()
             self._layer_ready_event.record(group.copy_stream)
