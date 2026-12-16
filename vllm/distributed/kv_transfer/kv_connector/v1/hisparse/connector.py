@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.kv_transfer import hisparse_ssd_config
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -36,6 +37,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
+from vllm.v1.hisparse.ssd import HiSparseSSDConfig, HiSparseSSDPlacement
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
     HiSparseRowMirror,
@@ -61,6 +63,12 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
     all_context_pages_on_device: bool
     residency_updates: dict[str, HiSparseResidencyUpdate]
+    # Experimental SSD tier: host blocks to write to SSD (host writer only),
+    # written blocks every rank now reads from SSD, and blocks allocated again
+    # whose SSD copies are stale.
+    ssd_demotions: tuple[int, ...] = ()
+    ssd_activations: tuple[int, ...] = ()
+    ssd_drops: tuple[int, ...] = ()
 
 
 @dataclass
@@ -68,6 +76,8 @@ class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     enqueued_transfer_counts: dict[int, int]
     completed_transfer_counts: dict[int, int]
     completed_host_cow_dst_ids: tuple[int, ...] = ()
+    # Host blocks whose SSD copy the host writer finished.
+    ssd_written_blocks: tuple[int, ...] = ()
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, HiSparseConnectorWorkerMetadata)
@@ -89,6 +99,10 @@ class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             completed_host_cow_dst_ids=tuple(
                 {*self.completed_host_cow_dst_ids, *other.completed_host_cow_dst_ids}
             ),
+            # Only the host writer writes SSD pages.
+            ssd_written_blocks=tuple(
+                {*self.ssd_written_blocks, *other.ssd_written_blocks}
+            ),
         )
 
 
@@ -99,12 +113,16 @@ class HiSparseConnectorScheduler:
         async_speculative: bool,
         draft_kv_lookahead: int = 0,
         import_step_tokens: int = 0,
+        ssd_config: HiSparseSSDConfig | None = None,
     ) -> None:
         self.coordinator: HiSparseCoordinator | None = None
         self.async_speculative = async_speculative
         self.draft_kv_lookahead = draft_kv_lookahead
         self.import_step_tokens = import_step_tokens
         self.requests: dict[str, Request] = {}
+        self.ssd_placement = (
+            HiSparseSSDPlacement(ssd_config) if ssd_config is not None else None
+        )
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
         assert self.coordinator is None
@@ -190,6 +208,31 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
+        ssd_demotions: tuple[int, ...] = ()
+        ssd_activations: tuple[int, ...] = ()
+        ssd_drops: tuple[int, ...] = ()
+        if self.ssd_placement is not None:
+            host_pool = self.coordinator.get_host_block_pool()
+            assert host_pool is not None and self.coordinator.host_manager is not None
+            host_block_size = self.coordinator.host_manager.block_size
+            # Only a prefix hit keeps its KV: a block with a hash inside a new
+            # request's computed prefix. Every other allocated block gets new KV.
+            prefix_hits = {
+                block_id
+                for request in scheduler_output.scheduled_new_reqs
+                for block_id in request.block_ids[host_group_id][
+                    : request.num_computed_tokens // host_block_size
+                ]
+                if host_pool.blocks[block_id].block_hash is not None
+            }
+            allocated = [
+                block_id for block_id in host_block_ids if block_id not in prefix_hits
+            ]
+            ssd_demotions, ssd_activations, ssd_drops = self.ssd_placement.take_step(
+                self.coordinator,
+                (request_id for request_id, _, _ in scheduled_requests),
+                allocated,
+            )
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
@@ -199,6 +242,9 @@ class HiSparseConnectorScheduler:
             self.coordinator.take_residency_updates(
                 scheduler_output.num_scheduled_tokens
             ),
+            ssd_demotions,
+            ssd_activations,
+            ssd_drops,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -220,6 +266,8 @@ class HiSparseConnectorScheduler:
             metadata.enqueued_transfer_counts,
             metadata.completed_transfer_counts,
         )
+        if self.ssd_placement is not None:
+            self.ssd_placement.on_written(metadata.ssd_written_blocks)
 
 
 class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
@@ -242,6 +290,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: HiSparseConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             speculative_config = vllm_config.speculative_config
+            ssd_config = hisparse_ssd_config(vllm_config.kv_transfer_config)
             self.connector_scheduler = HiSparseConnectorScheduler(
                 async_speculative=bool(
                     vllm_config.scheduler_config.async_scheduling
@@ -254,6 +303,11 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                     + vllm_config.num_lookahead_tokens
                     if vllm_config.num_speculative_tokens
                     else 0
+                ),
+                ssd_config=(
+                    HiSparseSSDConfig.from_dict(ssd_config)
+                    if ssd_config is not None
+                    else None
                 ),
             )
             max_model_len = vllm_config.model_config.max_model_len
@@ -377,12 +431,14 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         enqueued, completed = self.connector_worker.take_transfer_updates()
         host_copies = self.connector_worker.take_completed_host_cow_copies()
-        if not enqueued and not completed and not host_copies:
+        ssd_written = self.connector_worker.take_ssd_written()
+        if not enqueued and not completed and not host_copies and not ssd_written:
             return None
         return HiSparseConnectorWorkerMetadata(
             enqueued_transfer_counts={transfer_id: 1 for transfer_id in enqueued},
             completed_transfer_counts={transfer_id: 1 for transfer_id in completed},
             completed_host_cow_dst_ids=tuple(host_copies),
+            ssd_written_blocks=tuple(ssd_written),
         )
 
     def shutdown(self) -> None:
@@ -420,4 +476,6 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
         self.connector_scheduler.requests.pop(request.request_id, None)
+        if self.connector_scheduler.ssd_placement is not None:
+            self.connector_scheduler.ssd_placement.forget_request(request.request_id)
         return False, None

@@ -34,6 +34,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse.ssd import HiSparseSSDLayer, HiSparseSSDReadPlan
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -654,6 +655,9 @@ class HiSparseIndexGroup:
             2, dtype=stats_dtype, device="cpu", pin_memory=True
         )
         self.stats_row_bytes = 0
+        # Set by the SSD tier: splits this group's swap plan into host rows
+        # and SSD reads.
+        self.ssd_plan: HiSparseSSDReadPlan | None = None
 
 
 class HiSparseRuntime:
@@ -728,6 +732,7 @@ class HiSparseRuntime:
         self._layer_ready_event: torch.Event | None = None
         self._swap_staged = False
         self._swap_step = 0
+        self.ssd: HiSparseSSDLayer | None = None
         for name in (
             "hot",
             "hot_backing",
@@ -968,6 +973,28 @@ class HiSparseRuntime:
             shared.swap_counts[shared_rows],
         )
 
+    def _plan_ssd_reads(self, shared_rows: slice) -> HiSparseSSDReadPlan | None:
+        """Move the group's SSD-resident swap rows into its SSD read plan."""
+        group = self.index_group
+        plan = group.ssd_plan
+        if plan is None or self.ssd is None:
+            return None
+        shared = group.shared_topk
+        plan.plan(
+            shared.swap_host_physical_rows[shared_rows],
+            shared.swap_device_physical_rows[shared_rows],
+            shared.swap_counts[shared_rows],
+            self.ssd.tier.resident,
+        )
+        plan.planned_rows = shared_rows
+        return plan
+
+    def _swap_ssd_rows(self, plan: HiSparseSSDReadPlan, shared_rows: slice) -> None:
+        """Wait for this layer's SSD reads and copy them into the hot buffer."""
+        assert self.ssd is not None
+        self.ssd.wait()
+        self.ssd.gather(self, plan, shared_rows.stop - shared_rows.start)
+
     def _resolve_and_stage_group(
         self,
         *,
@@ -1004,8 +1031,17 @@ class HiSparseRuntime:
             runtimes = [self]
             if device_handle.prefetch_decode_group:
                 runtimes.extend(group.followers)
+            ssd_plan = self._plan_ssd_reads(shared_rows)
+            if ssd_plan is not None:
+                # Every staged layer's reads go out before any host copy, so
+                # later layers' reads overlap earlier layers' copies.
+                for runtime in runtimes:
+                    assert runtime.ssd is not None
+                    runtime.ssd.submit(ssd_plan)
             for runtime in runtimes:
                 runtime._swap_rows(shared_rows)
+                if ssd_plan is not None:
+                    runtime._swap_ssd_rows(ssd_plan, shared_rows)
                 if runtime._layer_ready_event is None:
                     runtime._layer_ready_event = torch.Event()
                 runtime._layer_ready_event.record(group.copy_stream)
@@ -1016,7 +1052,19 @@ class HiSparseRuntime:
         compute_stream = torch.accelerator.current_stream()
         group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
+            ssd_plan = group.ssd_plan
+            if (
+                ssd_plan is not None
+                and self.ssd is not None
+                and ssd_plan.planned_rows == shared_rows
+            ):
+                # The leader moved this step's SSD rows out of the shared plan.
+                self.ssd.submit(ssd_plan)
+            else:
+                ssd_plan = None
             self._swap_rows(shared_rows)
+            if ssd_plan is not None:
+                self._swap_ssd_rows(ssd_plan, shared_rows)
             if self._layer_ready_event is None:
                 self._layer_ready_event = torch.Event()
             self._layer_ready_event.record(group.copy_stream)

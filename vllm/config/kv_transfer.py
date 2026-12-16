@@ -13,9 +13,10 @@ KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
 
-def hisparse_host_pool_gib(
+def _hisparse_connector_extra_config(
     kv_transfer_config: "KVTransferConfig | None",
-) -> float | None:
+) -> dict[str, Any] | None:
+    """The kv_connector_extra_config of the one HiSparseConnector, if any."""
     if kv_transfer_config is None:
         return None
     if kv_transfer_config.kv_connector == "MultiConnector":
@@ -38,13 +39,37 @@ def hisparse_host_pool_gib(
         raise ValueError("Only one HiSparseConnector may be configured")
     if not entries:
         return None
-    host_pool_gib = entries[0].get("host_pool_gib")
+    return entries[0]
+
+
+def hisparse_host_pool_gib(
+    kv_transfer_config: "KVTransferConfig | None",
+) -> float | None:
+    extra_config = _hisparse_connector_extra_config(kv_transfer_config)
+    if extra_config is None:
+        return None
+    host_pool_gib = extra_config.get("host_pool_gib")
     if host_pool_gib is None:
         raise ValueError("HiSparseConnector requires host_pool_gib")
     host_pool_gib = float(host_pool_gib)
     if host_pool_gib <= 0:
         raise ValueError("HiSparseConnector host_pool_gib must be positive")
     return host_pool_gib
+
+
+def hisparse_ssd_config(
+    kv_transfer_config: "KVTransferConfig | None",
+) -> dict[str, Any] | None:
+    """The HiSparseConnector `ssd` option (experimental SSD tier), if set."""
+    extra_config = _hisparse_connector_extra_config(kv_transfer_config)
+    if extra_config is None:
+        return None
+    ssd = extra_config.get("ssd")
+    if ssd is None:
+        return None
+    if not isinstance(ssd, dict):
+        raise ValueError("HiSparseConnector 'ssd' must be a mapping")
+    return ssd
 
 
 class KVCacheAccess(enum.IntFlag):
