@@ -84,8 +84,15 @@ __device__ __forceinline__ int next_slot(int h, int size) {
   return h + 1 == size ? 0 : h + 1;
 }
 
+// 16-byte loads that one lane issues before it stores them in copy_row_warp.
+constexpr int kCopyVecsPerLane = 4;
+
 // Copy one row of `row_bytes` bytes with a single warp, 16 bytes at a time
-// when the addresses allow it, else 4 bytes or 1 byte at a time.
+// when the addresses allow it, else 4 bytes or 1 byte at a time. On the
+// 16-byte path each lane loads up to kCopyVecsPerLane vectors before it
+// stores them, so a warp keeps up to kCopyVecsPerLane x 32 loads of the row
+// in flight (src and dst must not overlap); lane l still copies the vectors
+// l, l + 32, l + 64, ... of the row.
 __device__ __forceinline__ void copy_row_warp(int lane_id, const char* src,
                                               char* dst, int64_t row_bytes) {
   const auto alignment = reinterpret_cast<uintptr_t>(src) |
@@ -95,8 +102,24 @@ __device__ __forceinline__ void copy_row_warp(int lane_id, const char* src,
     const int64_t num_vec = row_bytes / 16;
     const vec16_t* src4 = reinterpret_cast<const vec16_t*>(src);
     vec16_t* dst4 = reinterpret_cast<vec16_t*>(dst);
-    for (int64_t j = lane_id; j < num_vec; j += kWarpSize) {
-      HISPARSE_STORE_CG(dst4 + j, HISPARSE_LOAD_CG(src4 + j));
+    constexpr int64_t kChunk =
+        static_cast<int64_t>(kCopyVecsPerLane) * kWarpSize;
+    for (int64_t chunk = 0; chunk < num_vec; chunk += kChunk) {
+      vec16_t vals[kCopyVecsPerLane];
+#pragma unroll
+      for (int i = 0; i < kCopyVecsPerLane; ++i) {
+        const int64_t j = chunk + lane_id + i * kWarpSize;
+        if (j < num_vec) {
+          vals[i] = HISPARSE_LOAD_CG(src4 + j);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < kCopyVecsPerLane; ++i) {
+        const int64_t j = chunk + lane_id + i * kWarpSize;
+        if (j < num_vec) {
+          HISPARSE_STORE_CG(dst4 + j, vals[i]);
+        }
+      }
     }
     return;
   }
@@ -865,7 +888,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
 // Prefill staging: copy the planned host rows (miss_mask != 0) into the
 // staged cache. Fixed shape (num_rows x top_k), so it is CUDA-graph-capture
 // safe.
-__global__ void hisparse_gather_plan_kernel(
+__global__ __launch_bounds__(1024) void hisparse_gather_plan_kernel(
     const char* __restrict__ host_cache,         // [host_rows, row_bytes]
     char* __restrict__ hot_cache,                // [hot_rows, row_bytes]
     const int32_t* __restrict__ global_indices,  // [num_rows, top_k]
@@ -894,8 +917,9 @@ __global__ void hisparse_gather_plan_kernel(
   }
 }
 
-// Copy the compact swap rows produced by the residency resolver.
-__global__ void hisparse_gather_compact_kernel(
+// Copy the compact swap rows produced by the residency resolver. Launch bounds
+// keep 1024-thread blocks launchable with copy_row_warp's load registers.
+__global__ __launch_bounds__(1024) void hisparse_gather_compact_kernel(
     const char* __restrict__ host_cache, char* __restrict__ hot_cache,
     const int32_t* __restrict__ miss_global_indices,
     const int32_t* __restrict__ miss_hot_indices,
@@ -1428,7 +1452,14 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
                              torch::stable::Tensor& hot_cache,
                              torch::stable::Tensor const& miss_global_indices,
                              torch::stable::Tensor const& miss_hot_indices,
-                             torch::stable::Tensor const& miss_counts) {
+                             torch::stable::Tensor const& miss_counts,
+                             int64_t target_blocks, int64_t block_size) {
+  STD_TORCH_CHECK(target_blocks >= 1, "target_blocks must be at least 1, got ",
+                  target_blocks);
+  STD_TORCH_CHECK(block_size >= kWarpSize && block_size <= 1024 &&
+                      block_size % kWarpSize == 0,
+                  "block_size must be a multiple of 32 in [32, 1024], got ",
+                  block_size);
   const char* host_ptr = pinned_host_device_pointer(host_cache);
   STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
   STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
@@ -1460,11 +1491,14 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
     return;
   }
 
-  constexpr int kBlockSize = 512;
-  constexpr int kTargetBlocks = 64;
-  const int num_chunks = std::min(8, std::max(1, kTargetBlocks / num_rows));
-  // Keep copy occupancy bounded when speculative verification adds more rows.
-  const dim3 grid(std::min(num_rows, kTargetBlocks), num_chunks);
+  // Defaults (target_blocks 64, block_size 512): min(rows, 64) x
+  // min(8, max(1, 64 / rows)) blocks of 512 threads. Keep copy occupancy
+  // bounded when speculative verification adds more rows.
+  const int64_t num_chunks =
+      std::min<int64_t>(8, std::max<int64_t>(1, target_blocks / num_rows));
+  const dim3 grid(
+      static_cast<unsigned int>(std::min<int64_t>(num_rows, target_blocks)),
+      static_cast<unsigned int>(num_chunks));
   const int32_t hot_block_size = static_cast<int32_t>(hot_cache.size(1));
   const int64_t hot_rows = hot_cache.size(0) * hot_block_size;
   const int64_t hot_block_stride =
@@ -1472,7 +1506,8 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
   const torch::stable::accelerator::DeviceGuard device_guard(
       hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
-  hisparse_gather_compact_kernel<<<grid, kBlockSize, 0, stream>>>(
+  hisparse_gather_compact_kernel<<<grid, static_cast<unsigned int>(block_size),
+                                   0, stream>>>(
       host_ptr, static_cast<char*>(hot_cache.mutable_data_ptr()),
       miss_global_indices.const_data_ptr<int32_t>(),
       miss_hot_indices.const_data_ptr<int32_t>(),

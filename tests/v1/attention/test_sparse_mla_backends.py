@@ -3542,6 +3542,13 @@ def test_hisparse_resolve_residency_preserves_rows_across_eviction(row_width, kv
         (64, 576, True),
         (65, 32, False),
         (129, 576, True),
+        # One 16-byte vector, 72 (the GLM-5.3 bf16 row), 128 (one full
+        # load-before-store chunk of 4 x 32 vectors), 129 and 288 vectors.
+        (3, 16, True),
+        (4, 1152, False),
+        (5, 2048, True),
+        (2, 2064, False),
+        (2, 4608, True),
     ],
 )
 @pytest.mark.parametrize("use_graph", [False, True])
@@ -3611,6 +3618,67 @@ def test_hisparse_compact_gather_preserves_strided_payload(
     torch.testing.assert_close(
         backing.cpu(), torch.full(shape, sentinel, dtype=torch.uint8), rtol=0, atol=0
     )
+
+
+@requires_hisparse_ops
+@pytest.mark.parametrize("num_rows", [1, 5, 32, 65])
+def test_hisparse_compact_gather_launch_shape(num_rows):
+    """Every launch shape copies the same rows as the default one; shapes the
+    kernel cannot run are rejected."""
+    device = torch.device(DEVICE_TYPE)
+    top_k, block_size, row_bytes = 41, 64, 576
+    host_rows = num_rows * top_k + 7
+    host = (
+        torch.arange(host_rows * row_bytes)
+        .remainder_(253)
+        .to(torch.uint8)
+        .view(host_rows, row_bytes)
+        .pin_memory()
+    )
+    num_blocks = cdiv(num_rows * top_k, block_size)
+    generator = torch.Generator().manual_seed(num_rows)
+    source = torch.randint(
+        0, host_rows, (num_rows, top_k), dtype=torch.int32, generator=generator
+    ).to(device)
+    destination = (
+        torch.randperm(num_rows * top_k, generator=generator)
+        .to(torch.int32)
+        .view(num_rows, top_k)
+        .to(device)
+    )
+    counts = torch.randint(
+        0, top_k + 1, (num_rows,), dtype=torch.int32, generator=generator
+    ).to(device)
+
+    def gather(**launch) -> torch.Tensor:
+        hot = torch.zeros(
+            (num_blocks, block_size, row_bytes), dtype=torch.uint8, device=device
+        )
+        torch.ops._C_cache_ops.hisparse_gather_compact(
+            host, hot, source, destination, counts, **launch
+        )
+        return hot
+
+    expected = gather()
+    torch.testing.assert_close(
+        gather(target_blocks=64, block_size=512), expected, rtol=0, atol=0
+    )
+    for target_blocks in (1, 3, 16, 256):
+        for threads in (32, 96, 256, 1024):
+            torch.testing.assert_close(
+                gather(target_blocks=target_blocks, block_size=threads),
+                expected,
+                rtol=0,
+                atol=0,
+            )
+    for launch in (
+        {"target_blocks": 0},
+        {"block_size": 0},
+        {"block_size": 48},
+        {"block_size": 2048},
+    ):
+        with pytest.raises(RuntimeError):
+            gather(**launch)
 
 
 @requires_hisparse_ops

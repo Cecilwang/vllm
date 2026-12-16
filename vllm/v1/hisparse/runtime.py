@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import numpy as np
 import psutil
 import torch
 
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
@@ -582,6 +584,40 @@ def build_hisparse_prefill_staging_plan(
     )
 
 
+@functools.cache
+def _gather_launch_kwargs() -> tuple[dict[str, int], dict[str, int]]:
+    """`hisparse_gather_compact` launch arguments for (critical, background)
+    gathers. Critical: the compute stream waits for the gather right away (a
+    group leader's own gather in _resolve_and_stage_group, a layer that
+    stages its own gather in _stage_this_layer). Background: follower gathers
+    that the leader queues ahead of their layers. Per class,
+    VLLM_HISPARSE_GATHER_{CRITICAL,BACKGROUND}_{TARGET_BLOCKS,BLOCK_SIZE}
+    override VLLM_HISPARSE_GATHER_{TARGET_BLOCKS,BLOCK_SIZE}; an empty dict
+    keeps the kernel defaults."""
+
+    def read(gather_class: str) -> dict[str, int]:
+        kwargs = {}
+        for key, name in (
+            ("target_blocks", "TARGET_BLOCKS"),
+            ("block_size", "BLOCK_SIZE"),
+        ):
+            value = getattr(envs, f"VLLM_HISPARSE_GATHER_{gather_class}_{name}")
+            if value is None:
+                value = getattr(envs, f"VLLM_HISPARSE_GATHER_{name}")
+            if value is not None:
+                kwargs[key] = value
+        return kwargs
+
+    critical, background = read("CRITICAL"), read("BACKGROUND")
+    if critical or background:
+        logger.info(
+            "HiSparse gather launch arguments: critical %s, background %s.",
+            critical or "kernel defaults",
+            background or "kernel defaults",
+        )
+    return critical, background
+
+
 def _has_hisparse_ops() -> bool:
     try:
         get_hisparse_backend().check_available()
@@ -957,7 +993,9 @@ class HiSparseRuntime:
             num_valid_rows,
         )
 
-    def _swap_rows(self, shared_rows: slice) -> None:
+    def _swap_rows(self, shared_rows: slice, *, critical: bool) -> None:
+        """Gather this layer's swap rows; `critical` when the compute stream
+        waits for them right away (see _gather_launch_kwargs)."""
         hot = self.hot
         shared = self.index_group.shared_topk
         self.cache_ops.hisparse_gather_compact(
@@ -966,6 +1004,7 @@ class HiSparseRuntime:
             shared.swap_host_physical_rows[shared_rows],
             shared.swap_device_physical_rows[shared_rows],
             shared.swap_counts[shared_rows],
+            **_gather_launch_kwargs()[0 if critical else 1],
         )
 
     def _resolve_and_stage_group(
@@ -1005,7 +1044,9 @@ class HiSparseRuntime:
             if device_handle.prefetch_decode_group:
                 runtimes.extend(group.followers)
             for runtime in runtimes:
-                runtime._swap_rows(shared_rows)
+                # The leader's attention waits for its own rows right after
+                # this call; followers wait at their own layers.
+                runtime._swap_rows(shared_rows, critical=runtime is self)
                 if runtime._layer_ready_event is None:
                     runtime._layer_ready_event = torch.Event()
                 runtime._layer_ready_event.record(group.copy_stream)
@@ -1016,7 +1057,8 @@ class HiSparseRuntime:
         compute_stream = torch.accelerator.current_stream()
         group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
-            self._swap_rows(shared_rows)
+            # resolve_residency waits for this gather right after the call.
+            self._swap_rows(shared_rows, critical=True)
             if self._layer_ready_event is None:
                 self._layer_ready_event = torch.Event()
             self._layer_ready_event.record(group.copy_stream)

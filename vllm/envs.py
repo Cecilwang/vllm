@@ -66,6 +66,12 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_HISPARSE_GATHER_TARGET_BLOCKS: int | None = None
+    VLLM_HISPARSE_GATHER_BLOCK_SIZE: int | None = None
+    VLLM_HISPARSE_GATHER_CRITICAL_TARGET_BLOCKS: int | None = None
+    VLLM_HISPARSE_GATHER_CRITICAL_BLOCK_SIZE: int | None = None
+    VLLM_HISPARSE_GATHER_BACKGROUND_TARGET_BLOCKS: int | None = None
+    VLLM_HISPARSE_GATHER_BACKGROUND_BLOCK_SIZE: int | None = None
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1162,6 +1168,45 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 disables decode chunking.
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    ),
+    # Launch shape of the HiSparse compact gather (hisparse_gather_compact):
+    # grid min(rows, T) x min(8, max(1, T / rows)) with T target blocks, and
+    # threads per block (a multiple of 32 in [32, 1024]). Unset keeps the
+    # kernel defaults (T = 64, 512 threads). The CRITICAL_ / BACKGROUND_
+    # variants below override these for one gather class.
+    "VLLM_HISPARSE_GATHER_TARGET_BLOCKS": lambda: (
+        int(os.environ["VLLM_HISPARSE_GATHER_TARGET_BLOCKS"])
+        if "VLLM_HISPARSE_GATHER_TARGET_BLOCKS" in os.environ
+        else None
+    ),
+    "VLLM_HISPARSE_GATHER_BLOCK_SIZE": lambda: (
+        int(os.environ["VLLM_HISPARSE_GATHER_BLOCK_SIZE"])
+        if "VLLM_HISPARSE_GATHER_BLOCK_SIZE" in os.environ
+        else None
+    ),
+    # Per gather class: critical gathers are waited for right away (a group
+    # leader's own gather, a layer that stages its own gather); background
+    # gathers are follower gathers that the leader queues ahead of their
+    # layers.
+    "VLLM_HISPARSE_GATHER_CRITICAL_TARGET_BLOCKS": lambda: (
+        int(os.environ["VLLM_HISPARSE_GATHER_CRITICAL_TARGET_BLOCKS"])
+        if "VLLM_HISPARSE_GATHER_CRITICAL_TARGET_BLOCKS" in os.environ
+        else None
+    ),
+    "VLLM_HISPARSE_GATHER_CRITICAL_BLOCK_SIZE": lambda: (
+        int(os.environ["VLLM_HISPARSE_GATHER_CRITICAL_BLOCK_SIZE"])
+        if "VLLM_HISPARSE_GATHER_CRITICAL_BLOCK_SIZE" in os.environ
+        else None
+    ),
+    "VLLM_HISPARSE_GATHER_BACKGROUND_TARGET_BLOCKS": lambda: (
+        int(os.environ["VLLM_HISPARSE_GATHER_BACKGROUND_TARGET_BLOCKS"])
+        if "VLLM_HISPARSE_GATHER_BACKGROUND_TARGET_BLOCKS" in os.environ
+        else None
+    ),
+    "VLLM_HISPARSE_GATHER_BACKGROUND_BLOCK_SIZE": lambda: (
+        int(os.environ["VLLM_HISPARSE_GATHER_BACKGROUND_BLOCK_SIZE"])
+        if "VLLM_HISPARSE_GATHER_BACKGROUND_BLOCK_SIZE" in os.environ
+        else None
     ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
@@ -2624,6 +2669,13 @@ def compile_factors() -> dict[str, object]:
         # Expert-load dump directory; the counting runs in eager or CUDA graph
         # regions only (DeepSeek-V4.1 on ROCm is not torch.compiled).
         "VLLM_DSV41_EXPERT_COUNTS",
+        # HiSparse gather launch shape: a custom-op argument at run time.
+        "VLLM_HISPARSE_GATHER_TARGET_BLOCKS",
+        "VLLM_HISPARSE_GATHER_BLOCK_SIZE",
+        "VLLM_HISPARSE_GATHER_CRITICAL_TARGET_BLOCKS",
+        "VLLM_HISPARSE_GATHER_CRITICAL_BLOCK_SIZE",
+        "VLLM_HISPARSE_GATHER_BACKGROUND_TARGET_BLOCKS",
+        "VLLM_HISPARSE_GATHER_BACKGROUND_BLOCK_SIZE",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.

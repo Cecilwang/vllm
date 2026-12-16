@@ -1159,7 +1159,9 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                        Tensor! hot_cache,"
       "                        Tensor miss_global_indices,"
       "                        Tensor miss_hot_indices,"
-      "                        Tensor miss_counts) -> ()");
+      "                        Tensor miss_counts,"
+      "                        int target_blocks=64,"
+      "                        int block_size=512) -> ()");
 
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(

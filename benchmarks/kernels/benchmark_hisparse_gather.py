@@ -29,8 +29,16 @@ def benchmark(args, num_rows: int) -> dict:
     misses = int(args.top_k * args.miss_ratio)
     counts[:: args.active_every] = misses
 
+    launch = {}
+    if args.target_blocks is not None:
+        launch["target_blocks"] = args.target_blocks
+    if args.block_size is not None:
+        launch["block_size"] = args.block_size
+
     def run():
-        torch.ops._C_cache_ops.hisparse_gather_compact(host, hot, rows, rows, counts)
+        torch.ops._C_cache_ops.hisparse_gather_compact(
+            host, hot, rows, rows, counts, **launch
+        )
 
     samples = [
         triton.testing.do_bench_cudagraph(run, rep=args.rep_ms)
@@ -44,6 +52,8 @@ def benchmark(args, num_rows: int) -> dict:
         "row_bytes": args.row_bytes,
         "miss_ratio": args.miss_ratio,
         "active_every": args.active_every,
+        "target_blocks": args.target_blocks,
+        "block_size": args.block_size,
         "latency_us": [ms * 1000 for ms in samples],
         "median_us": median_ms * 1000,
         "host_to_device_GB_s": bytes_copied / median_ms / 1e6,
@@ -61,6 +71,18 @@ def main():
     parser.add_argument("--active-every", type=int, default=1)
     parser.add_argument("--rep-ms", type=int, default=100)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument(
+        "--target-blocks",
+        type=int,
+        default=None,
+        help="hisparse_gather_compact target_blocks (default: the kernel's 64)",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=None,
+        help="hisparse_gather_compact threads per block (default: 512)",
+    )
     args = parser.parse_args()
     if (
         min(
