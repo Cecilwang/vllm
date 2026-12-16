@@ -3542,6 +3542,13 @@ def test_hisparse_resolve_residency_preserves_rows_across_eviction(row_width, kv
         (64, 576, True),
         (65, 32, False),
         (129, 576, True),
+        # One 16-byte vector, 72 (the GLM-5.3 bf16 row), 128 (one full
+        # load-before-store chunk of 4 x 32 vectors), 129 and 288 vectors.
+        (3, 16, True),
+        (4, 1152, False),
+        (5, 2048, True),
+        (2, 2064, False),
+        (2, 4608, True),
     ],
 )
 @pytest.mark.parametrize("use_graph", [False, True])
