@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Python side of csrc/hisparse_ssd_io.cu: the GPU-submitted O_DIRECT reader.
 
-The library (the SSD tier's ``io_library``, built from that file) exposes two
-CUDA ops, ``torch.ops._hisparse_ssd.hisparse_ssd_submit`` and
-``hisparse_ssd_wait``, and a small C ABI (``hsd_*``) for the engine that owns
-the request ring and its I/O threads.
+The library (the SSD tier's ``io_library``, built from that file) exposes
+CUDA ops ``torch.ops._hisparse_ssd.hisparse_ssd_submit``,
+``hisparse_ssd_wait`` and ``hisparse_ssd_clock``, and a small C ABI
+(``hsd_*``) for the engine that owns the request ring and serves it.
 """
 
 from __future__ import annotations
@@ -30,6 +30,13 @@ IO_OP_READ = 0
 IO_OP_WRITE = 1
 IO_OP_SHIFT = 48
 IO_FILE_SHIFT = 56
+# io_mode values of the engine.
+IO_MODES = {"threads": 0, "aio": 1}
+# Columns of `SSDIOEngine.trace` (TraceRecord in csrc/hisparse_ssd_io.cu):
+# ring position; stamp time (GPU globaltimer, or host clock for submit_host);
+# host times taken off the ring, submitted and completed (CLOCK_REALTIME, ns);
+# completion slot; bytes; error code.
+TRACE_COLUMNS = ("pos", "stamp", "take", "start", "end", "slot", "len", "result")
 _OPS_NAMESPACE = "_hisparse_ssd"
 
 
@@ -50,6 +57,9 @@ class _Library:
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_int64,
             ctypes.c_char_p,
             ctypes.c_int,
         ]
@@ -74,6 +84,18 @@ class _Library:
         ]
         lib.hsd_wait_host.restype = ctypes.c_uint32
         lib.hsd_wait_host.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int64]
+        lib.hsd_trace.restype = ctypes.c_int64
+        lib.hsd_trace.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+        lib.hsd_wait_time.restype = ctypes.c_uint64
+        lib.hsd_wait_time.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.hsd_clock_watch.restype = ctypes.c_int
+        lib.hsd_clock_watch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.hsd_now_ns.restype = ctypes.c_uint64
         lib.hsd_num_slots.restype = ctypes.c_int
         lib.hsd_ring_capacity.restype = ctypes.c_int
         self.num_slots = int(lib.hsd_num_slots())
@@ -86,12 +108,15 @@ def load_ssd_io_library(path: str) -> _Library:
 
 
 class SSDIOEngine:
-    """A request ring and its I/O threads over files opened with O_DIRECT.
+    """A request ring and the thread(s) that serve it from files (O_DIRECT).
 
     Requests are int64 rows ``[file offset, host address, len | op << 48 |
     file index << 56]``. Offsets, lengths and host addresses must suit
     O_DIRECT on the files' filesystem; host addresses must lie in a region
-    added with `add_region`.
+    added with `add_region`. With io_mode "aio" one thread takes, submits and
+    reaps every request; with "threads" a poller hands them to `num_threads`
+    pread threads. The serving thread spins for `poll_spin_us` after its last
+    request before it sleeps in 20 us steps.
     """
 
     def __init__(
@@ -102,7 +127,12 @@ class SSDIOEngine:
         num_threads: int,
         writable: bool = False,
         cuda_mapped: bool = True,
+        io_mode: str = "aio",
+        poll_spin_us: int = 50_000,
+        trace_entries: int = 0,
     ) -> None:
+        if io_mode not in IO_MODES:
+            raise ValueError(f"Unknown SSD io_mode {io_mode!r}")
         self._lib = load_ssd_io_library(library)
         encoded = [path.encode() for path in paths]
         c_paths = (ctypes.c_char_p * len(encoded))(*encoded)
@@ -113,6 +143,9 @@ class SSDIOEngine:
             int(writable),
             num_threads,
             int(cuda_mapped),
+            IO_MODES[io_mode],
+            poll_spin_us,
+            trace_entries,
             error,
             len(error),
         )
@@ -121,6 +154,8 @@ class SSDIOEngine:
                 f"HiSparse SSD engine failed to start: {error.value.decode()}"
             )
         self._handle: int | None = handle
+        self.io_mode = io_mode
+        self.trace_entries = trace_entries
         self.num_slots = self._lib.num_slots
         self.ring_ptr = int(self._lib.cdll.hsd_ring_device_ptr(handle))
         self._regions: list[torch.Tensor] = []
@@ -170,6 +205,48 @@ class SSDIOEngine:
     def wait_host(self, slot: int, timeout_ms: int = 10_000) -> int:
         assert self._handle is not None
         return int(self._lib.cdll.hsd_wait_host(self._handle, slot, timeout_ms))
+
+    def trace(self, max_records: int) -> np.ndarray:
+        """The last `max_records` traced requests, oldest first, as int64 rows
+        with `TRACE_COLUMNS` (empty without trace_entries)."""
+        assert self._handle is not None
+        out = np.zeros((max(max_records, 0), len(TRACE_COLUMNS)), dtype=np.int64)
+        n = self._lib.cdll.hsd_trace(self._handle, out.ctypes.data, max_records)
+        return out[:n]
+
+    def wait_times(self, slot: int) -> tuple[int, int]:
+        """GPU globaltimer when the last wait on `slot` started and ended."""
+        assert self._handle is not None
+        cdll = self._lib.cdll
+        return (
+            int(cdll.hsd_wait_time(self._handle, slot, 0)),
+            int(cdll.hsd_wait_time(self._handle, slot, 1)),
+        )
+
+    def clock_offset_ns(self, device_tensor: torch.Tensor, samples: int = 32) -> int:
+        """Host CLOCK_REALTIME minus GPU globaltimer, in ns (upper bound).
+
+        The GPU writes its clock to host memory and the host notes when it
+        sees it, so each sample is late by the write's travel time; the
+        smallest sample is kept.
+        """
+        assert self._handle is not None
+        best = None
+        gpu_ns, host_ns = ctypes.c_uint64(), ctypes.c_uint64()
+        for _ in range(samples):
+            self._lib.ops.hisparse_ssd_clock(device_tensor, self.ring_ptr)
+            if self._lib.cdll.hsd_clock_watch(
+                self._handle, 1000, ctypes.byref(gpu_ns), ctypes.byref(host_ns)
+            ):
+                raise RuntimeError("HiSparse SSD clock probe timed out")
+            offset = int(host_ns.value) - int(gpu_ns.value)
+            best = offset if best is None else min(best, offset)
+        torch.accelerator.synchronize()
+        assert best is not None
+        return best
+
+    def host_now_ns(self) -> int:
+        return int(self._lib.cdll.hsd_now_ns())
 
     def close(self) -> None:
         if self._handle is not None:

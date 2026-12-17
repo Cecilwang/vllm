@@ -5,24 +5,32 @@
 // SSD tier (vllm/v1/hisparse/ssd.py).
 //
 // A one-CTA kernel reserves positions in a ring in host-mapped memory, writes
-// its requests there and stamps each entry with its position. A CPU poller
-// takes the entries in position order and hands them to I/O threads that
-// serve them with pread/pwrite. Each request names a completion slot; a second
-// kernel waits until the slot's completed count reaches the count submitted to
-// it. Both are fixed-argument launches that read the request count from
-// device memory, so they can be captured in a CUDA graph.
+// its requests there and stamps each entry with its position. A CPU thread
+// takes the entries in position order and serves them, either itself with
+// Linux AIO (io_mode 1: no thread hand-off) or through a pool of threads that
+// call pread/pwrite (io_mode 0). Each request names a completion slot; a
+// second kernel waits until the slot's completed count reaches the count
+// submitted to it. Both are fixed-argument launches that read the request
+// count from device memory, so they can be captured in a CUDA graph.
 //
 // The design follows SGLang's HiSparse SSD tier (sgl-project/sglang#57639,
-// ssd_io.cu), with three changes: positions are reserved with a device atomic
+// ssd_io.cu), with these changes: positions are reserved with a device atomic
 // and published per entry, so kernels on several streams can submit at once;
 // completions are counted per slot, so a layer waits only for its own reads;
-// and submit and wait are separate launches, so other copies run while the
-// reads are in flight.
+// submit and wait are separate launches, so other copies run while the reads
+// are in flight; and the AIO mode serves every read from the polling thread.
+//
+// Tracing (trace_entries > 0) records, per request, the GPU time it was
+// stamped (globaltimer), and the host times (CLOCK_REALTIME) it was taken off
+// the ring, submitted and completed; the wait kernel records when it started
+// and when it saw the slot complete. hisparse_ssd_clock + hsd_clock_watch
+// measure the offset between the two clocks.
 //
 // The engine's lifecycle is a C ABI (hsd_*) for ctypes. With cuda_mapped = 0
 // the ring is ordinary host memory and hsd_submit_host / hsd_wait_host drive
-// it from the CPU, which lets tests run the I/O threads without a GPU.
+// it from the CPU, which lets tests run the engine without a GPU.
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -32,9 +40,13 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <linux/aio_abi.h>
 #include <mutex>
 #include <string>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -52,13 +64,18 @@ namespace hisparse_ssd {
 
 constexpr uint32_t kRingCapacity = 16384;
 constexpr uint32_t kNumSlots = 512;
+// AIO requests in flight, and per io_submit call.
+constexpr uint32_t kAioDepth = 1024;
+constexpr uint32_t kAioBatch = 64;
 constexpr uint8_t kOpWrite = 1;
 // Far longer than a healthy drive takes for one request.
 constexpr unsigned long long kStallNs = 5ull * 1000 * 1000 * 1000;
-// The poller spins this long after the last entry before it starts sleeping,
-// so it stays awake across the layers of one decode step.
-constexpr auto kPollSpin = std::chrono::milliseconds(2);
 constexpr auto kPollSleep = std::chrono::microseconds(20);
+
+enum IoMode : int {
+  kIoThreads = 0,
+  kIoAio = 1,
+};
 
 // Sticky error codes; mirrored by SSD_IO_ERRORS in vllm/v1/hisparse/ssd_io.py.
 enum ErrorCode : uint32_t {
@@ -84,10 +101,12 @@ static_assert(sizeof(IoReq) == 24);
 
 struct RingEntry {
   IoReq req;
+  // GPU globaltimer (or host CLOCK_REALTIME for hsd_submit_host) at stamping.
+  uint64_t stamp_ns;
   // position + 1 once the entry is written; the poller checks it.
   volatile uint64_t seq;
 };
-static_assert(sizeof(RingEntry) == 32);
+static_assert(sizeof(RingEntry) == 40);
 
 // Shared by the GPU (through a host-mapped device pointer) and the CPU.
 struct alignas(64) RingShared {
@@ -95,9 +114,42 @@ struct alignas(64) RingShared {
   uint64_t pad0[7];
   volatile uint32_t error;  // sticky ErrorCode
   uint32_t pad1[15];
+  volatile uint64_t clock_probe;  // GPU -> CPU: globaltimer for the offset
+  uint64_t pad2[7];
   volatile uint64_t done[kNumSlots];  // CPU -> GPU: requests served per slot
+  // GPU globaltimer when the last wait on each slot started and finished.
+  volatile uint64_t wait_begin_ns[kNumSlots];
+  volatile uint64_t wait_end_ns[kNumSlots];
   RingEntry ring[kRingCapacity];
 };
+
+// One traced request (hsd_trace copies these as 8 int64 words).
+struct TraceRecord {
+  uint64_t pos;
+  uint64_t stamp_ns;  // RingEntry::stamp_ns
+  uint64_t take_ns;   // host: taken off the ring
+  uint64_t start_ns;  // host: pread called or io_submit called
+  uint64_t end_ns;    // host: pread returned or AIO completion reaped
+  uint64_t slot;
+  uint64_t len;
+  int64_t result;  // ErrorCode, -1 while in flight
+};
+static_assert(sizeof(TraceRecord) == 64);
+
+inline uint64_t host_now_ns() {
+  timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+inline void cpu_relax() {
+#if defined(__x86_64__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#endif
+}
 
 __device__ __forceinline__ unsigned long long global_timer_ns() {
   unsigned long long t;
@@ -165,6 +217,7 @@ __global__ void hisparse_ssd_submit_kernel(
       RingEntry* entry = &shared->ring[pos % kRingCapacity];
       entry->req =
           decode_request(reqs + 3 * static_cast<int64_t>(start + i), slot);
+      entry->stamp_ns = global_timer_ns();
       // The payload before the stamp the poller waits for.
       __threadfence_system();
       entry->seq = pos + 1;
@@ -178,8 +231,9 @@ __global__ void hisparse_ssd_wait_kernel(
     const unsigned long long* __restrict__ expected, RingShared* shared,
     uint16_t slot) {
   const unsigned long long target = expected[slot];
-  unsigned long long seen = shared->done[slot];
   unsigned long long since = global_timer_ns();
+  shared->wait_begin_ns[slot] = since;
+  unsigned long long seen = shared->done[slot];
   while (seen < target) {
     if (shared->error != kOk) return;
     __nanosleep(256);
@@ -192,7 +246,14 @@ __global__ void hisparse_ssd_wait_kernel(
       return;
     }
   }
+  shared->wait_end_ns[slot] = global_timer_ns();
   // The completion count before this stream's later reads of the payload.
+  __threadfence_system();
+}
+
+// Write the GPU clock where hsd_clock_watch can see it.
+__global__ void hisparse_ssd_clock_kernel(RingShared* shared) {
+  shared->clock_probe = global_timer_ns();
   __threadfence_system();
 }
 
@@ -204,18 +265,30 @@ struct Region {
 class Engine {
  public:
   Engine(const std::vector<std::string>& paths, bool writable, int num_threads,
-         bool cuda_mapped)
-      : cuda_mapped_(cuda_mapped) {
+         bool cuda_mapped, int io_mode, int64_t poll_spin_us,
+         int64_t trace_entries)
+      : cuda_mapped_(cuda_mapped),
+        io_mode_(io_mode),
+        poll_spin_(std::chrono::microseconds(poll_spin_us)),
+        trace_(static_cast<size_t>(trace_entries > 0 ? trace_entries : 0)) {
+    if (io_mode != kIoThreads && io_mode != kIoAio) {
+      error_text_ = "unknown io_mode " + std::to_string(io_mode);
+      return;
+    }
     for (const auto& path : paths) {
       const int fd =
           open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_DIRECT);
       if (fd < 0) {
         error_text_ =
             "cannot open " + path + " with O_DIRECT: " + std::strerror(errno);
-        close_files();
         return;
       }
       fds_.push_back(fd);
+    }
+    if (io_mode_ == kIoAio && syscall(SYS_io_setup, kAioDepth, &aio_) < 0) {
+      error_text_ = std::string("io_setup failed: ") + std::strerror(errno);
+      aio_ = 0;
+      return;
     }
     void* shared = nullptr;
     if (cuda_mapped_) {
@@ -223,29 +296,30 @@ class Engine {
                         cudaHostAllocMapped | cudaHostAllocPortable) !=
           cudaSuccess) {
         error_text_ = "cudaHostAlloc of the SSD ring failed";
-        close_files();
         return;
       }
     } else {
       shared = std::aligned_alloc(64, sizeof(RingShared));
       if (shared == nullptr) {
         error_text_ = "allocating the SSD ring failed";
-        close_files();
         return;
       }
     }
     shared_ = static_cast<RingShared*>(shared);
     std::memset(shared, 0, sizeof(RingShared));
-    if (cuda_mapped_) {
-      if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&shared_dev_),
-                                   shared, 0) != cudaSuccess) {
-        error_text_ = "cudaHostGetDevicePointer of the SSD ring failed";
-        return;
-      }
+    if (cuda_mapped_ &&
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&shared_dev_), shared,
+                                 0) != cudaSuccess) {
+      error_text_ = "cudaHostGetDevicePointer of the SSD ring failed";
+      return;
     }
-    poller_ = std::thread([this] { poll_loop(); });
-    for (int i = 0; i < num_threads; ++i) {
-      workers_.emplace_back([this] { work_loop(); });
+    if (io_mode_ == kIoAio) {
+      poller_ = std::thread([this] { aio_loop(); });
+    } else {
+      poller_ = std::thread([this] { poll_loop(); });
+      for (int i = 0; i < num_threads; ++i) {
+        workers_.emplace_back([this] { work_loop(); });
+      }
     }
   }
 
@@ -254,7 +328,8 @@ class Engine {
     cv_.notify_all();
     if (poller_.joinable()) poller_.join();
     for (auto& worker : workers_) worker.join();
-    close_files();
+    if (aio_ != 0) syscall(SYS_io_destroy, aio_);
+    for (int fd : fds_) close(fd);
     if (shared_ != nullptr) {
       if (cuda_mapped_) {
         cudaFreeHost(shared_);
@@ -294,6 +369,7 @@ class Engine {
       entry->req.slot = slot;
       entry->req.op = static_cast<uint8_t>((w2 >> 48) & 0xff);
       entry->req.file_idx = static_cast<uint8_t>((w2 >> 56) & 0xff);
+      entry->stamp_ns = host_now_ns();
       __atomic_store_n(&entry->seq, pos + 1, __ATOMIC_RELEASE);
     }
     return kOk;
@@ -306,76 +382,143 @@ class Engine {
     while (__atomic_load_n(&shared_->done[slot], __ATOMIC_ACQUIRE) < target) {
       if (shared_->error != kOk) return shared_->error;
       if (std::chrono::steady_clock::now() > deadline) return kStalled;
-      std::this_thread::yield();
+      cpu_relax();
     }
     return kOk;
   }
 
- private:
-  void close_files() {
-    for (int fd : fds_) close(fd);
-    fds_.clear();
+  // Copy the records of the last `max_records` taken positions, oldest first.
+  int64_t copy_trace(int64_t* out, int64_t max_records) const {
+    const uint64_t taken =
+        __atomic_load_n(&shared_->consumed, __ATOMIC_ACQUIRE);
+    const uint64_t keep = std::min<uint64_t>(
+        {taken, static_cast<uint64_t>(trace_.size()),
+         static_cast<uint64_t>(max_records > 0 ? max_records : 0)});
+    for (uint64_t i = 0; i < keep; ++i) {
+      const uint64_t pos = taken - keep + i;
+      std::memcpy(out + 8 * i, &trace_[pos % trace_.size()],
+                  sizeof(TraceRecord));
+    }
+    return static_cast<int64_t>(keep);
   }
 
-  // Takes stamped entries in position order and queues them for the threads.
+  // Spin until the GPU writes clock_probe; return it and the host time.
+  int clock_watch(int64_t timeout_ms, uint64_t* gpu_ns, uint64_t* host_ns) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    uint64_t value;
+    while ((value = __atomic_load_n(&shared_->clock_probe, __ATOMIC_ACQUIRE)) ==
+           0) {
+      if (std::chrono::steady_clock::now() > deadline) return 1;
+    }
+    *host_ns = host_now_ns();
+    *gpu_ns = value;
+    __atomic_store_n(&shared_->clock_probe, 0, __ATOMIC_RELEASE);
+    return 0;
+  }
+
+ private:
+  struct Taken {
+    IoReq req;
+    uint64_t pos;
+  };
+
+  TraceRecord* trace_at(uint64_t pos) {
+    return trace_.empty() ? nullptr : &trace_[pos % trace_.size()];
+  }
+
+  // Take the next stamped entry, if any, and free its ring position.
+  bool take(uint64_t& next, Taken& taken) {
+    RingEntry* entry = &shared_->ring[next % kRingCapacity];
+    if (__atomic_load_n(&entry->seq, __ATOMIC_ACQUIRE) != next + 1) {
+      return false;
+    }
+    taken.req = entry->req;
+    taken.pos = next;
+    if (TraceRecord* t = trace_at(next)) {
+      *t = TraceRecord{next, entry->stamp_ns, host_now_ns(), 0,
+                       0,    taken.req.slot,  taken.req.len, -1};
+    }
+    ++next;
+    __atomic_store_n(&shared_->consumed, next, __ATOMIC_RELEASE);
+    return true;
+  }
+
+  void finish(const Taken& taken, uint32_t err, uint64_t end_ns) {
+    if (TraceRecord* t = trace_at(taken.pos)) {
+      t->end_ns = end_ns;
+      t->result = err;
+    }
+    if (err != kOk) {
+      uint32_t ok = kOk;
+      __atomic_compare_exchange_n(&shared_->error, &ok, err, false,
+                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&shared_->done[taken.req.slot % kNumSlots], 1,
+                       __ATOMIC_RELEASE);
+  }
+
+  uint32_t check(const IoReq& req) {
+    if (req.file_idx >= fds_.size()) return kBadFile;
+    std::lock_guard<std::mutex> lock(regions_mu_);
+    for (const auto& r : regions_) {
+      if (req.host_addr >= r.base &&
+          req.host_addr + req.len <= r.base + r.bytes) {
+        return kOk;
+      }
+    }
+    return kBadAddress;
+  }
+
+  static void enter_poll_thread() {
+    // Keep the idle sleep near 20 us instead of the default 50 us slack.
+    prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+  }
+
+  // io_mode 0: take stamped entries in order and queue them for the threads.
   void poll_loop() {
+    enter_poll_thread();
     using Clock = std::chrono::steady_clock;
     uint64_t next = 0;
     auto last_entry = Clock::now();
     while (running_.load(std::memory_order_acquire)) {
-      RingEntry* entry = &shared_->ring[next % kRingCapacity];
-      if (__atomic_load_n(&entry->seq, __ATOMIC_ACQUIRE) == next + 1) {
-        const IoReq req = entry->req;
+      Taken taken;
+      if (take(next, taken)) {
         {
           std::lock_guard<std::mutex> lock(mu_);
-          queue_.push_back(req);
+          queue_.push_back(taken);
         }
         cv_.notify_one();
-        ++next;
-        __atomic_store_n(&shared_->consumed, next, __ATOMIC_RELEASE);
         last_entry = Clock::now();
-      } else if (Clock::now() - last_entry > kPollSpin) {
+      } else if (Clock::now() - last_entry > poll_spin_) {
         std::this_thread::sleep_for(kPollSleep);
       } else {
-        std::this_thread::yield();
+        cpu_relax();
       }
     }
   }
 
   void work_loop() {
     while (true) {
-      IoReq req;
+      Taken taken;
       {
         std::unique_lock<std::mutex> lock(mu_);
         cv_.wait(lock, [this] {
           return !queue_.empty() || !running_.load(std::memory_order_acquire);
         });
         if (queue_.empty()) return;
-        req = queue_.front();
+        taken = queue_.front();
         queue_.pop_front();
       }
-      const uint32_t err = serve(req);
-      if (err != kOk) {
-        uint32_t ok = kOk;
-        __atomic_compare_exchange_n(&shared_->error, &ok, err, false,
-                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-      }
-      __atomic_fetch_add(&shared_->done[req.slot % kNumSlots], 1,
-                         __ATOMIC_RELEASE);
+      if (TraceRecord* t = trace_at(taken.pos)) t->start_ns = host_now_ns();
+      const uint32_t err = serve(taken.req);
+      finish(taken, err, host_now_ns());
     }
   }
 
   uint32_t serve(const IoReq& req) {
-    if (req.file_idx >= fds_.size()) return kBadFile;
-    bool inside = false;
-    {
-      std::lock_guard<std::mutex> lock(regions_mu_);
-      for (const auto& r : regions_) {
-        inside |= req.host_addr >= r.base &&
-                  req.host_addr + req.len <= r.base + r.bytes;
-      }
-    }
-    if (!inside) return kBadAddress;
+    const uint32_t err = check(req);
+    if (err != kOk) return err;
     char* buf = reinterpret_cast<char*>(req.host_addr);
     const int fd = fds_[req.file_idx];
     uint32_t left = req.len;
@@ -394,9 +537,117 @@ class Engine {
     return kOk;
   }
 
+  // io_mode 1: one thread takes entries, submits them with io_submit and
+  // reaps completions without blocking, so no thread has to wake up.
+  void aio_loop() {
+    enter_poll_thread();
+    using Clock = std::chrono::steady_clock;
+    struct Pending {
+      Taken taken;
+      iocb cb;
+    };
+    std::vector<Pending> table(kAioDepth);
+    std::vector<uint32_t> free_list;
+    for (uint32_t i = kAioDepth; i > 0; --i) free_list.push_back(i - 1);
+    std::vector<iocb*> batch;
+    std::vector<uint32_t> batch_index;
+    std::vector<io_event> events(kAioDepth);
+    uint32_t in_flight = 0;
+    uint64_t next = 0;
+    auto last_activity = Clock::now();
+
+    auto reap = [&](long min_events, timespec* timeout) -> long {
+      const long n =
+          syscall(SYS_io_getevents, aio_, min_events,
+                  static_cast<long>(kAioDepth), events.data(), timeout);
+      const uint64_t now = host_now_ns();
+      for (long k = 0; k < n; ++k) {
+        const uint32_t i = static_cast<uint32_t>(events[k].data);
+        Pending& p = table[i];
+        const bool ok = events[k].res == static_cast<int64_t>(p.taken.req.len);
+        finish(p.taken, ok ? kOk : kIoFailed, now);
+        free_list.push_back(i);
+        --in_flight;
+      }
+      return n > 0 ? n : 0;
+    };
+
+    while (running_.load(std::memory_order_acquire) || in_flight > 0) {
+      bool progressed = false;
+      while (running_.load(std::memory_order_relaxed) && !free_list.empty() &&
+             batch.size() < kAioBatch) {
+        Taken taken;
+        if (!take(next, taken)) break;
+        progressed = true;
+        const uint32_t err = check(taken.req);
+        if (err != kOk) {
+          finish(taken, err, host_now_ns());
+          continue;
+        }
+        const uint32_t i = free_list.back();
+        free_list.pop_back();
+        Pending& p = table[i];
+        p.taken = taken;
+        std::memset(&p.cb, 0, sizeof(p.cb));
+        p.cb.aio_data = i;
+        p.cb.aio_lio_opcode =
+            taken.req.op == kOpWrite ? IOCB_CMD_PWRITE : IOCB_CMD_PREAD;
+        p.cb.aio_fildes = static_cast<uint32_t>(fds_[taken.req.file_idx]);
+        p.cb.aio_buf = taken.req.host_addr;
+        p.cb.aio_nbytes = taken.req.len;
+        p.cb.aio_offset = static_cast<int64_t>(taken.req.file_off);
+        batch.push_back(&p.cb);
+        batch_index.push_back(i);
+      }
+      size_t submitted = 0;
+      int retries = 0;
+      while (submitted < batch.size()) {
+        const uint64_t now = host_now_ns();
+        for (size_t k = submitted; k < batch.size(); ++k) {
+          if (TraceRecord* t = trace_at(table[batch_index[k]].taken.pos)) {
+            t->start_ns = now;
+          }
+        }
+        const long r = syscall(SYS_io_submit, aio_,
+                               static_cast<long>(batch.size() - submitted),
+                               batch.data() + submitted);
+        if (r > 0) {
+          submitted += static_cast<size_t>(r);
+          in_flight += static_cast<uint32_t>(r);
+          continue;
+        }
+        if (r < 0 && (errno == EAGAIN || errno == EINTR) && ++retries < 1000) {
+          timespec short_wait{0, 100000};
+          reap(in_flight > 0 ? 1 : 0, &short_wait);
+          continue;
+        }
+        // The first remaining request was refused: fail it and go on.
+        const uint32_t i = batch_index[submitted];
+        finish(table[i].taken, kIoFailed, host_now_ns());
+        free_list.push_back(i);
+        ++submitted;
+      }
+      batch.clear();
+      batch_index.clear();
+      timespec no_wait{0, 0};
+      if (in_flight > 0 && reap(0, &no_wait) > 0) progressed = true;
+      if (progressed) {
+        last_activity = Clock::now();
+      } else if (in_flight == 0 && Clock::now() - last_activity > poll_spin_) {
+        std::this_thread::sleep_for(kPollSleep);
+      } else {
+        cpu_relax();
+      }
+    }
+  }
+
   bool cuda_mapped_;
+  int io_mode_;
+  std::chrono::microseconds poll_spin_;
+  std::vector<TraceRecord> trace_;
   std::string error_text_;
   std::vector<int> fds_;
+  aio_context_t aio_ = 0;
   std::mutex regions_mu_;
   std::vector<Region> regions_;
   RingShared* shared_ = nullptr;
@@ -404,7 +655,7 @@ class Engine {
 
   std::mutex mu_;
   std::condition_variable cv_;
-  std::deque<IoReq> queue_;
+  std::deque<Taken> queue_;
 
   std::atomic<bool> running_{true};
   std::thread poller_;
@@ -419,12 +670,15 @@ class Engine {
 extern "C" {
 
 // Returns an engine handle, or nullptr with the reason in `error` (up to
-// error_len bytes, NUL terminated).
+// error_len bytes, NUL terminated). io_mode: 0 threads, 1 AIO.
 void* hsd_create(const char* const* paths, int num_paths, int writable,
-                 int num_threads, int cuda_mapped, char* error, int error_len) {
+                 int num_threads, int cuda_mapped, int io_mode,
+                 int64_t poll_spin_us, int64_t trace_entries, char* error,
+                 int error_len) {
   std::vector<std::string> path_list(paths, paths + num_paths);
   auto* engine = new hisparse_ssd::Engine(path_list, writable != 0, num_threads,
-                                          cuda_mapped != 0);
+                                          cuda_mapped != 0, io_mode,
+                                          poll_spin_us, trace_entries);
   if (!engine->error_text().empty()) {
     if (error != nullptr && error_len > 0) {
       std::strncpy(error, engine->error_text().c_str(), error_len - 1);
@@ -470,6 +724,26 @@ uint32_t hsd_wait_host(void* engine, int slot, int64_t timeout_ms) {
       static_cast<uint16_t>(slot % hisparse_ssd::kNumSlots), timeout_ms);
 }
 
+int64_t hsd_trace(void* engine, int64_t* out, int64_t max_records) {
+  return static_cast<hisparse_ssd::Engine*>(engine)->copy_trace(out,
+                                                                max_records);
+}
+
+// GPU globaltimer when the last wait on `slot` started (which = 0) or saw the
+// slot complete (which = 1).
+uint64_t hsd_wait_time(void* engine, int slot, int which) {
+  auto* shared = static_cast<hisparse_ssd::Engine*>(engine)->shared();
+  const int s = slot % hisparse_ssd::kNumSlots;
+  return which == 0 ? shared->wait_begin_ns[s] : shared->wait_end_ns[s];
+}
+
+int hsd_clock_watch(void* engine, int64_t timeout_ms, uint64_t* gpu_ns,
+                    uint64_t* host_ns) {
+  return static_cast<hisparse_ssd::Engine*>(engine)->clock_watch(
+      timeout_ms, gpu_ns, host_ns);
+}
+
+uint64_t hsd_now_ns() { return hisparse_ssd::host_now_ns(); }
 int hsd_num_slots() { return hisparse_ssd::kNumSlots; }
 int hsd_ring_capacity() { return hisparse_ssd::kRingCapacity; }
 
@@ -493,6 +767,12 @@ void check_counters(torch::stable::Tensor const& reserve,
           expected.scalar_type() == torch::headeronly::ScalarType::Long &&
           reserve.numel() >= 1 && expected.is_contiguous(),
       "SSD reserve/expected must be contiguous int64 CUDA tensors");
+}
+
+void check_launch(const char* what) {
+  const cudaError_t launch_error = cudaGetLastError();
+  STD_TORCH_CHECK(launch_error == cudaSuccess, "HiSparse SSD ", what,
+                  " launch failed: ", cudaGetErrorString(launch_error));
 }
 
 }  // namespace
@@ -526,10 +806,7 @@ void hisparse_ssd_submit(torch::stable::Tensor const& reqs,
       static_cast<unsigned long long*>(expected.mutable_data_ptr()),
       reinterpret_cast<hisparse_ssd::RingShared*>(ring_ptr),
       static_cast<uint16_t>(slot));
-  const cudaError_t launch_error = cudaGetLastError();
-  STD_TORCH_CHECK(
-      launch_error == cudaSuccess,
-      "HiSparse SSD submit launch failed: ", cudaGetErrorString(launch_error));
+  check_launch("submit");
 }
 
 // Make the current stream wait until `slot` served what was submitted to it.
@@ -548,10 +825,21 @@ void hisparse_ssd_wait(torch::stable::Tensor const& expected, int64_t ring_ptr,
           expected.const_data_ptr<int64_t>()),
       reinterpret_cast<hisparse_ssd::RingShared*>(ring_ptr),
       static_cast<uint16_t>(slot));
-  const cudaError_t launch_error = cudaGetLastError();
-  STD_TORCH_CHECK(
-      launch_error == cudaSuccess,
-      "HiSparse SSD wait launch failed: ", cudaGetErrorString(launch_error));
+  check_launch("wait");
+}
+
+// Write the GPU clock to the ring for hsd_clock_watch (the tensor only names
+// the device).
+void hisparse_ssd_clock(torch::stable::Tensor const& device_tensor,
+                        int64_t ring_ptr) {
+  STD_TORCH_CHECK(device_tensor.is_cuda(), "SSD clock needs a CUDA tensor");
+  STD_TORCH_CHECK(ring_ptr != 0, "SSD ring is not mapped on the device");
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      device_tensor.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  hisparse_ssd::hisparse_ssd_clock_kernel<<<1, 1, 0, stream>>>(
+      reinterpret_cast<hisparse_ssd::RingShared*>(ring_ptr));
+  check_launch("clock");
 }
 
   #ifndef HISPARSE_SSD_NS
@@ -568,11 +856,13 @@ HISPARSE_SSD_LIBRARY(HISPARSE_SSD_NS, ops) {
       "hisparse_ssd_submit(Tensor reqs, Tensor count, Tensor! reserve,"
       "                    Tensor! expected, int ring_ptr, int slot) -> ()");
   ops.def("hisparse_ssd_wait(Tensor expected, int ring_ptr, int slot) -> ()");
+  ops.def("hisparse_ssd_clock(Tensor device_tensor, int ring_ptr) -> ()");
 }
 
 HISPARSE_SSD_LIBRARY_IMPL(HISPARSE_SSD_NS, CUDA, ops) {
   ops.impl("hisparse_ssd_submit", TORCH_BOX(&hisparse_ssd_submit));
   ops.impl("hisparse_ssd_wait", TORCH_BOX(&hisparse_ssd_wait));
+  ops.impl("hisparse_ssd_clock", TORCH_BOX(&hisparse_ssd_clock));
 }
 
 #endif  // HISPARSE_SSD_NO_TORCH

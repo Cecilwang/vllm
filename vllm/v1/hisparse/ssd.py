@@ -88,8 +88,17 @@ class HiSparseSSDConfig:
     tmpfs). The file is created sparse and removed at shutdown."""
     io_library: str
     """Library built from csrc/hisparse_ssd_io.cu."""
+    io_mode: str = "aio"
+    """How the engine serves reads: "aio" (one thread submits and reaps
+    Linux AIO, no thread hand-off) or "threads" (a poller hands each read to
+    one of `io_threads` pread threads)."""
     io_threads: int = 32
-    """CPU threads serving reads; also the most reads in flight."""
+    """pread threads of io_mode "threads"."""
+    poll_spin_us: int = 50_000
+    """The serving thread spins this long after its last read before it
+    sleeps in 20 us steps (one CPU core while decode reads)."""
+    trace_entries: int = 0
+    """Requests the engine keeps timestamps for (tests and profiling)."""
     read_alignment: int = 4096
     """O_DIRECT alignment of file offsets, lengths and host addresses. 512 is
     enough on most devices with 512 B logical blocks and reads fewer bytes."""
@@ -111,6 +120,11 @@ class HiSparseSSDConfig:
     SSD, to set the share of decode reads that go to SSD."""
     write_mb_per_s: float = 256.0
     """Page writes are paced to this rate, so they take less read IOPS."""
+    max_file_gib: float = 64.0
+    """Disk space the tier's file may take: pages past it stay on the host."""
+    min_free_gib: float = 200.0
+    """Free space the tier leaves on the file's filesystem: it does not
+    start, and stops writing pages, below it."""
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> HiSparseSSDConfig:
@@ -122,8 +136,19 @@ class HiSparseSSDConfig:
             if not raw.get(name):
                 raise ValueError(f"HiSparse SSD tier requires '{name}'")
         config = cls(**raw)
+        if config.io_mode not in ("aio", "threads"):
+            raise ValueError("HiSparse SSD io_mode must be 'aio' or 'threads'")
         if config.io_threads <= 0:
             raise ValueError("HiSparse SSD io_threads must be positive")
+        if config.poll_spin_us < 0 or config.trace_entries < 0:
+            raise ValueError(
+                "HiSparse SSD poll_spin_us and trace_entries must not be negative"
+            )
+        if config.max_file_gib <= 0 or config.min_free_gib < 0:
+            raise ValueError(
+                "HiSparse SSD max_file_gib must be positive and min_free_gib "
+                "not negative"
+            )
         alignment = config.read_alignment
         if alignment < 512 or alignment & (alignment - 1):
             raise ValueError(
@@ -424,6 +449,67 @@ def execute_requests(
             raise OSError(f"short SSD read: {done} of {length} B at {file_offset}")
 
 
+class HiSparseSSDSpace:
+    """Disk space guard of the tier's file (host writer only).
+
+    Each host block has a fixed extent in the sparse file, so the file takes
+    at most (distinct blocks written) x extent bytes. A block is admitted only
+    while that stays within `max_bytes` and the filesystem keeps
+    `min_free_bytes` free; a refused page stays on the host only.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        extent_bytes: int,
+        max_bytes: int,
+        min_free_bytes: int,
+        statvfs: Any = os.statvfs,
+    ) -> None:
+        self.path = path
+        self.extent_bytes = extent_bytes
+        self.max_extents = max_bytes // extent_bytes
+        self.min_free_bytes = min_free_bytes
+        self._statvfs = statvfs
+        self._extents: set[int] = set()
+        self.refused = 0
+        free = self.free_bytes()
+        if free - max_bytes < min_free_bytes:
+            raise ValueError(
+                f"HiSparse SSD tier: {path} has {free / 2**30:.1f} GiB free; "
+                f"max_file_gib={max_bytes / 2**30:.1f} would leave less than "
+                f"min_free_gib={min_free_bytes / 2**30:.1f}."
+            )
+
+    def free_bytes(self) -> int:
+        st = self._statvfs(self.path)
+        return st.f_bavail * st.f_frsize
+
+    def admit(self, block: int) -> bool:
+        if block in self._extents:
+            return True
+        if (
+            len(self._extents) >= self.max_extents
+            or self.free_bytes() - self.extent_bytes < self.min_free_bytes
+        ):
+            if not self.refused:
+                logger.warning(
+                    "HiSparse SSD tier: disk budget reached (%d pages, %.1f GiB "
+                    "free); more pages stay on the host only.",
+                    len(self._extents),
+                    self.free_bytes() / 2**30,
+                )
+            self.refused += 1
+            return False
+        self._extents.add(block)
+        return True
+
+    @property
+    def used_bytes(self) -> int:
+        return len(self._extents) * self.extent_bytes
+
+
 class HiSparseSSDLayer:
     """One runtime's view of the tier: its file page and staging rows."""
 
@@ -477,11 +563,13 @@ class HiSparseSSDTier:
         file_name: str,
         is_writer: bool,
         barrier: Any = None,
+        rank: int = 0,
     ) -> None:
         from vllm.v1.hisparse.runtime import allocate_pinned_host_pool
         from vllm.v1.hisparse.ssd_io import SSDIOEngine
 
         self.config = config
+        self.rank = rank
         first = host_caches[0]
         row_bytes = first.shape[-1] * first.element_size()
         self.geometry = SSDReadGeometry(
@@ -505,7 +593,14 @@ class HiSparseSSDTier:
         self.is_writer = is_writer
         os.makedirs(config.path, exist_ok=True)
         self.path = os.path.join(config.path, file_name)
+        self.space: HiSparseSSDSpace | None = None
         if is_writer:
+            self.space = HiSparseSSDSpace(
+                config.path,
+                extent_bytes=geometry.extent_bytes,
+                max_bytes=int(config.max_file_gib * 2**30),
+                min_free_bytes=int(config.min_free_gib * 2**30),
+            )
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 os.ftruncate(fd, num_host_blocks * geometry.extent_bytes)
@@ -519,7 +614,12 @@ class HiSparseSSDTier:
         total = self.layer_staging_bytes * len(host_caches)
         self._staging, self._staging_registered = allocate_pinned_host_pool(total)
         self.engine: SSDIOEngine = SSDIOEngine(
-            config.io_library, [self.path], num_threads=config.io_threads
+            config.io_library,
+            [self.path],
+            num_threads=config.io_threads,
+            io_mode=config.io_mode,
+            poll_spin_us=config.poll_spin_us,
+            trace_entries=config.trace_entries,
         )
         self.engine.add_region(self._staging_registered)
         num_slots = self.engine.num_slots
@@ -551,14 +651,23 @@ class HiSparseSSDTier:
             )
             self._writer.start()
         self._last_log = time.monotonic()
+        self._stats_host = torch.zeros(
+            len(SSD_STAT_NAMES), dtype=torch.int64, pin_memory=True
+        )
+        self._stats_copied: torch.Event | None = None
         logger.info(
-            "HiSparse SSD tier: %s, %d layers, %d-byte reads aligned, "
-            "%.1f MiB pinned staging (%d rows per layer).",
+            "HiSparse SSD tier: rank=%d file=%s layers=%d io_mode=%s "
+            "alignment=%d staging_mib=%.1f staging_reads_per_layer=%d "
+            "writer=%s max_file_gib=%.1f",
+            rank,
             self.path,
             len(host_caches),
+            config.io_mode,
             config.read_alignment,
             total / 2**20,
-            self.staging_slots * geometry.slot_rows,
+            self.staging_slots,
+            is_writer,
+            config.max_file_gib,
         )
 
     def staging_view(self, layer: int) -> torch.Tensor:
@@ -643,6 +752,9 @@ class HiSparseSSDTier:
             with self._lock:
                 if self._generation.get(block, 0) != generation:
                     continue
+            assert self.space is not None
+            if not self.space.admit(block):
+                continue
             start = time.monotonic()
             views = [
                 layer[block * page : (block + 1) * page] for layer in self._host_bytes
@@ -667,16 +779,37 @@ class HiSparseSSDTier:
         if now - self._last_log < 30 or not self.plans:
             return
         self._last_log = now
-        totals = torch.stack([plan.stats for plan in self.plans]).sum(0).tolist()
+        # Log the totals copied last time and start a new copy, so logging
+        # never waits for the device.
+        if self._stats_copied is not None:
+            if not self._stats_copied.query():
+                return
+            self._log_stats(self._stats_host.tolist())
+        self._stats_host.copy_(
+            torch.stack([plan.stats for plan in self.plans]).sum(0),
+            non_blocking=True,
+        )
+        if self._stats_copied is None:
+            self._stats_copied = torch.Event()
+        self._stats_copied.record()
+
+    def _log_stats(self, totals: list[int]) -> None:
         logger.info(
-            "HiSparse SSD tier: %d pages readable from SSD; %s",
+            "HiSparse SSD stats: rank=%d resident_pages=%d file_gib=%.2f "
+            "refused_pages=%d %s",
+            self.rank,
             len(self._resident_blocks),
-            ", ".join(f"{n}={v}" for n, v in zip(SSD_STAT_NAMES, totals)),
+            self.space.used_bytes / 2**30 if self.space is not None else 0.0,
+            self.space.refused if self.space is not None else 0,
+            " ".join(f"{n}={v}" for n, v in zip(SSD_STAT_NAMES, totals)),
         )
 
     def shutdown(self) -> None:
         from vllm.v1.hisparse.runtime import release_pinned_state
 
+        if self.plans:
+            torch.accelerator.synchronize()
+            self._log_stats(torch.stack([p.stats for p in self.plans]).sum(0).tolist())
         if self._writes is not None and self._writer is not None:
             self._writes.put(None)
             self._writer.join()

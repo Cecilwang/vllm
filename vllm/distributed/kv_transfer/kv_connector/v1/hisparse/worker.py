@@ -421,6 +421,7 @@ class HiSparseConnectorWorker:
             ),
             is_writer=self.is_host_writer,
             barrier=get_tp_group().barrier if tp_size > 1 else None,
+            rank=get_tensor_model_parallel_rank(),
         )
         for layer, cache in enumerate(self.cache_handles):
             cache.runtime.ssd = HiSparseSSDLayer(tier, layer)

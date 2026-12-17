@@ -32,9 +32,11 @@ from vllm.v1.hisparse.ssd import (
     HiSparseSSDConfig,
     HiSparseSSDPlacement,
     HiSparseSSDReadPlan,
+    HiSparseSSDSpace,
     SSDReadGeometry,
     execute_requests,
 )
+from vllm.v1.hisparse.ssd_io import TRACE_COLUMNS
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
 
 ROW_BYTES = 1152  # GLM-5.x bf16 MLA row
@@ -49,6 +51,13 @@ def _config(**overrides):
 def test_config_defaults_and_validation():
     config = _config()
     assert config.read_alignment == 4096 and config.io_threads == 32
+    assert config.io_mode == "aio" and config.trace_entries == 0
+    assert config.max_file_gib == 64.0 and config.min_free_gib == 200.0
+    assert _config(io_mode="threads").io_mode == "threads"
+    with pytest.raises(ValueError, match="io_mode"):
+        _config(io_mode="uring")
+    with pytest.raises(ValueError, match="max_file_gib"):
+        _config(max_file_gib=0)
     assert _config(read_alignment=512).read_alignment == 512
     with pytest.raises(ValueError, match="path"):
         HiSparseSSDConfig.from_dict({"io_library": "/x.so"})
@@ -492,12 +501,45 @@ def _test_dir():
     return os.environ.get("VLLM_HISPARSE_SSD_TEST_DIR") or tempfile.gettempdir()
 
 
+def _statvfs(free_bytes):
+    return lambda path: SimpleNamespace(f_bavail=free_bytes // 4096, f_frsize=4096)
+
+
+def test_space_guard_caps_the_file_and_keeps_free_space():
+    extent = 5 * 2**20
+    with pytest.raises(ValueError, match="min_free_gib"):
+        HiSparseSSDSpace(
+            "/x",
+            extent_bytes=extent,
+            max_bytes=10 * extent,
+            min_free_bytes=95 * extent,
+            statvfs=_statvfs(100 * extent),
+        )
+    free = [100 * extent]
+    space = HiSparseSSDSpace(
+        "/x",
+        extent_bytes=extent,
+        max_bytes=3 * extent,
+        min_free_bytes=50 * extent,
+        statvfs=lambda path: SimpleNamespace(f_bavail=free[0] // 4096, f_frsize=4096),
+    )
+    assert space.admit(1) and space.admit(2) and space.admit(3)
+    assert not space.admit(4)  # file cap: 3 extents
+    assert space.admit(2)  # rewriting a written extent takes no new space
+    assert space.used_bytes == 3 * extent and space.refused == 1
+    space.max_extents = 10
+    free[0] = 50 * extent  # another writer filled the disk
+    assert not space.admit(5)
+    assert space.refused == 2
+
+
 @pytest.mark.skipif(
     not os.environ.get("VLLM_HISPARSE_SSD_TEST_LIB"),
     reason="needs VLLM_HISPARSE_SSD_TEST_LIB (built csrc/hisparse_ssd_io.cu)",
 )
+@pytest.mark.parametrize("io_mode", ["aio", "threads"])
 @pytest.mark.parametrize("alignment", [512, 4096])
-def test_engine_serves_planned_reads(alignment):
+def test_engine_serves_planned_reads(alignment, io_mode):
     from vllm.v1.hisparse.ssd_io import SSDIOEngine
 
     library = os.environ["VLLM_HISPARSE_SSD_TEST_LIB"]
@@ -526,7 +568,14 @@ def test_engine_serves_planned_reads(alignment):
         staging_bytes = plan.staging_slots * pool.geometry.slot_bytes
         memory = mmap.mmap(-1, staging_bytes * pool.num_layers)
         staging = torch.frombuffer(memory, dtype=torch.uint8)
-        engine = SSDIOEngine(library, [pool.path], num_threads=8, cuda_mapped=False)
+        engine = SSDIOEngine(
+            library,
+            [pool.path],
+            num_threads=8,
+            cuda_mapped=False,
+            io_mode=io_mode,
+            trace_entries=4096,
+        )
         try:
             engine.add_region(staging)
             for layer in range(pool.num_layers):
@@ -537,6 +586,16 @@ def test_engine_serves_planned_reads(alignment):
                 assert engine.wait_host(layer) == 0
                 assert engine.done(layer) == count
             assert engine.error() == 0
+            # Every request is traced in order, with host times in order.
+            trace = engine.trace(4096)
+            assert trace.shape == (pool.num_layers * count, len(TRACE_COLUMNS))
+            column = {name: i for i, name in enumerate(TRACE_COLUMNS)}
+            assert (np.diff(trace[:, column["pos"]]) == 1).all()
+            assert (trace[:, column["result"]] == 0).all()
+            stamp, take = trace[:, column["stamp"]], trace[:, column["take"]]
+            start, end = trace[:, column["start"]], trace[:, column["end"]]
+            assert (stamp <= take).all() and (take <= start).all()
+            assert (start <= end).all()
             view = staging.numpy().reshape(pool.num_layers, -1, ROW_BYTES)
             ssd_rows = plan.ssd_rows(num_rows)
             ssd_device = plan.ssd_device_rows(num_rows)
