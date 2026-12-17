@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
@@ -465,7 +465,11 @@ class HiSparsePrefillStagingPlan:
     # Host rows with a device copy (revived GPU copies): the flat
     # device-cache row to read instead of DMAing from host, -1 for misses.
     gpu_row_ids: torch.Tensor | None = None
-    gpu_source_key: tuple[int, int] | None = None
+    # Each device group's (gpu_row_ids, miss_mask), by device table and
+    # device block size. Layers of different groups interleave.
+    gpu_sources: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict
+    )
 
     def ensure_gpu_sources(
         self,
@@ -482,18 +486,32 @@ class HiSparsePrefillStagingPlan:
         miss_mask=0 rows gathered device-to-device by `gather_prefill_cache`.
         """
         source_key = (device_state_rows.data_ptr(), device_block_size)
-        if self.gpu_source_key == source_key:
-            return
+        sources = self.gpu_sources.get(source_key)
+        if sources is None:
+            sources = self._resolve_gpu_sources(
+                device_state_rows, state_indices, device_block_size
+            )
+            if sources is None:
+                return
+            self.gpu_sources[source_key] = sources
+        self.gpu_row_ids, self.miss_mask = sources
+
+    def _resolve_gpu_sources(
+        self,
+        device_state_rows: torch.Tensor,
+        state_indices: torch.Tensor,
+        device_block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         block_size = self.block_size
         if device_block_size <= 0 or block_size % device_block_size != 0:
-            return
+            return None
         device = self.row_ids.device
         num_unique = self.row_ids.shape[1] // block_size
         host_ids = self.row_ids[0].view(num_unique, block_size)[:, 0] // block_size
         new_bt = self.block_table.to(torch.int64)
         num_rows, num_cols = new_bt.shape
         if num_rows == 0 or state_indices.shape[0] < num_rows:
-            return
+            return None
         device_block_table = device_state_rows.index_select(
             0, state_indices[:num_rows].clamp(min=0)
         )
@@ -530,9 +548,8 @@ class HiSparsePrefillStagingPlan:
         # Block id 0 is the null block in both id spaces.
         valid_rows = self.row_ids.view(num_unique, block_size) >= 0
         hit = (per_off_block > 0) & (host_ids[:, None] > 0) & valid_rows
-        self.gpu_row_ids = torch.where(hit, gpu_rows, -1).reshape(1, -1).to(torch.int32)
-        self.miss_mask = ((self.gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
-        self.gpu_source_key = source_key
+        gpu_row_ids = torch.where(hit, gpu_rows, -1).reshape(1, -1).to(torch.int32)
+        return gpu_row_ids, ((gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
 
 
 def hisparse_staging_block_capacity(seq_lens_cpu: torch.Tensor, block_size: int) -> int:

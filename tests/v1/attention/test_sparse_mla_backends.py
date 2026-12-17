@@ -252,6 +252,7 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_multi_step_writes_request_major_output",
     "test_hisparse_newest_write_and_recycled_slot_invalidation",
     "test_hisparse_prefill_device_sources_follow_each_device_group",
+    "test_hisparse_prefill_device_sources_resolve_once_per_device_group",
     "test_hisparse_prefill_reuses_builder_staging_plan",
     "test_hisparse_prefill_staging_plan_masks_unused_blocks",
     "test_hisparse_prefill_staging_plan_resolves_device_sources",
@@ -4638,6 +4639,87 @@ def test_hisparse_prefill_device_sources_follow_each_device_group():
         }
         first_page, second_page = state_rows[1, group, :2].tolist()
         assert staged == {5: first_page, 2: second_page}
+
+
+def _reference_prefill_gpu_sources(plan, device_state_rows, state_indices, dbs):
+    """`ensure_gpu_sources` before it kept one result per device group."""
+    block_size = plan.block_size
+    num_unique = plan.row_ids.shape[1] // block_size
+    host_ids = plan.row_ids[0].view(num_unique, block_size)[:, 0] // block_size
+    new_bt = plan.block_table.to(torch.int64)
+    num_rows, num_cols = new_bt.shape
+    device_block_table = device_state_rows.index_select(
+        0, state_indices[:num_rows].clamp(min=0)
+    )
+    flat_pos = torch.arange(num_rows * num_cols)
+    rep = torch.full((num_unique,), num_rows * num_cols, dtype=torch.int64)
+    rep.scatter_reduce_(0, new_bt.reshape(-1), flat_pos, reduce="amin")
+    rep_row = (rep // num_cols).clamp(max=device_block_table.shape[0] - 1)
+    rep_col = rep % num_cols
+    pages_per_block = block_size // dbs
+    res_pos = rep_col[:, None] * pages_per_block + torch.arange(pages_per_block)
+    res_cols = device_block_table.shape[1]
+    res_blocks = torch.where(
+        res_pos < res_cols,
+        torch.gather(
+            device_block_table.to(torch.int64)[rep_row],
+            1,
+            res_pos.clamp(max=max(res_cols - 1, 0)),
+        ),
+        torch.zeros_like(res_pos),
+    )
+    offsets = torch.arange(block_size)
+    per_off_block = res_blocks[:, offsets // dbs]
+    gpu_rows = per_off_block * dbs + (offsets % dbs)[None, :]
+    valid_rows = plan.row_ids.view(num_unique, block_size) >= 0
+    hit = (per_off_block > 0) & (host_ids[:, None] > 0) & valid_rows
+    gpu_row_ids = torch.where(hit, gpu_rows, -1).reshape(1, -1).to(torch.int32)
+    return gpu_row_ids, ((gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
+
+
+def _random_prefill_staging_case(seed: int, block_size: int, num_state_rows: int):
+    """A staging plan over requests that share host blocks, and the state rows
+    the requests run in."""
+    gen = torch.Generator().manual_seed(seed)
+    num_reqs = int(torch.randint(1, 4, (1,), generator=gen))
+    num_cols = int(torch.randint(1, 6, (1,), generator=gen))
+    block_table = torch.randint(0, 10, (num_reqs, num_cols), generator=gen)
+    seq_lens = torch.randint(1, num_cols * block_size + 1, (num_reqs,), generator=gen)
+    plan = build_hisparse_prefill_staging_plan(
+        block_table.to(torch.int32),
+        seq_lens.to(torch.int32),
+        block_size,
+        int(((seq_lens + block_size - 1) // block_size).sum()),
+        first_request=0,
+    )
+    state_indices = torch.randperm(num_state_rows, generator=gen)[:num_reqs]
+    return plan, state_indices.to(torch.int32), gen
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_hisparse_prefill_device_sources_resolve_once_per_device_group(seed):
+    """Interleaved device groups each resolve their sources once per plan, to
+    the rows that resolving them again at every layer gives."""
+    block_size, num_groups, num_state_rows = 4, 3, 6
+    dbs = (1, 2, 4)[seed % 3]
+    plan, state_indices, gen = _random_prefill_staging_case(
+        seed, block_size, num_state_rows
+    )
+    pages = plan.block_table.shape[1] * block_size // dbs + 1
+    residency = torch.randint(1, 40, (num_groups, num_state_rows, pages), generator=gen)
+    residency *= torch.rand(residency.shape, generator=gen) < 0.6
+    residency = residency.to(torch.int32)
+
+    first: dict[int, torch.Tensor] = {}
+    for group in torch.randint(0, num_groups, (12,), generator=gen).tolist():
+        plan.ensure_gpu_sources(residency[group], state_indices, dbs)
+        gpu_row_ids, miss_mask = _reference_prefill_gpu_sources(
+            plan, residency[group], state_indices, dbs
+        )
+        assert plan.gpu_row_ids is not None
+        assert torch.equal(plan.gpu_row_ids, gpu_row_ids)
+        assert torch.equal(plan.miss_mask, miss_mask)
+        assert plan.gpu_row_ids is first.setdefault(group, plan.gpu_row_ids)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
