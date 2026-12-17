@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -169,6 +170,8 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
     hisparse_group: Any | None = None
     prefill_stream: torch.Stream | None = None
     prefill_ready_events: list[torch.Event] = field(default_factory=list)
+    # A staged prefill's block table and its top-k converted against it.
+    prefill_topk: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None = None
 
     def _current_stream(self) -> Any:
         return torch.accelerator.current_stream()
@@ -273,6 +276,24 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         if staging_plan.first_request > 0:
             req_ids = req_ids - staging_plan.first_request
         return staged_cache, staging_plan.block_table, req_ids
+
+    def convert_prefill_topk(
+        self,
+        layer_index: int,
+        block_table: torch.Tensor,
+        convert: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Convert a staged prefill's top-k once for all layers in this group.
+
+        The layers read one indexer result and stage by one plan;
+        `block_table` is that plan's, as `stage_prefill_rows` returns it.
+        """
+        cached = self.prefill_topk
+        if layer_index == 0 or cached is None or cached[0] is not block_table:
+            cached = self.prefill_topk = (block_table, convert())
+        if layer_index == self.num_layers - 1:
+            self.prefill_topk = None
+        return cached[1]
 
     def _prefill_gather_plan(
         self, layer_index: int, attn_metadata: Any

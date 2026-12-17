@@ -255,6 +255,7 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_prefill_device_sources_resolve_once_per_device_group",
     "test_hisparse_prefill_device_rows_stage_rows_gpu_row_ids_address",
     "test_hisparse_prefill_reuses_builder_staging_plan",
+    "test_hisparse_prefill_topk_converts_once_per_index_group_forward",
     "test_hisparse_prefill_staging_plan_masks_unused_blocks",
     "test_hisparse_prefill_staging_plan_resolves_device_sources",
     "test_hisparse_prefill_staging_remap",
@@ -6373,6 +6374,42 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     torch.testing.assert_close(request_ids, torch.tensor([0, 1], dtype=torch.int32))
     assert ensure_offsets == [0, 1]
     assert calls[-1] == (source, plan, device_cache)
+
+
+def test_hisparse_prefill_topk_converts_once_per_index_group_forward():
+    """The layers of an index group share one staged top-k conversion per
+    forward: the leader converts, and the next forward converts again."""
+    empty = torch.empty(0, dtype=torch.int32)
+    index_group = HiSparseMLAIndexGroup(
+        logical_topk_indices=empty,
+        physical_topk_indices=empty,
+        valid_topk_counts=empty,
+        side_stream=None,
+        logical_topk_ready=None,
+        physical_topk_ready=None,
+        has_indexer=True,
+        num_layers=3,
+    )
+    converted: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def convert():
+        converted.append((torch.full((2, 4), len(converted)), torch.ones(2)))
+        return converted[-1]
+
+    for _ in range(2):
+        # Each forward stages by its own plan.
+        block_table = torch.zeros((1, 1), dtype=torch.int32)
+        results = [
+            index_group.convert_prefill_topk(layer, block_table, convert)
+            for layer in range(3)
+        ]
+        assert all(result is converted[-1] for result in results)
+    assert len(converted) == 2
+
+    # A follower whose plan differs from the leader's converts its own.
+    index_group.convert_prefill_topk(0, torch.zeros(1), convert)
+    assert index_group.convert_prefill_topk(1, block_table, convert) is converted[-1]
+    assert len(converted) == 4
 
 
 class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):
