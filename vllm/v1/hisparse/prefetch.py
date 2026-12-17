@@ -43,11 +43,14 @@ prefill, mixed, padded (non-uniform) and piecewise-graph batches.
 
 Enable
 ------
-`VLLM_HISPARSE_PREFETCH=A<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>][:wait|:early[:ordered|:ordered_exact]]`
+`VLLM_HISPARSE_PREFETCH=A<d>|S<d>|B<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>][:wait|:early[:ordered|:ordered_exact]]`
 (e.g. `A4:2.0`, `A4:2.0:union`, `S4:2.0`, `A4:1.25:all:early`,
 `A4:1.25:all:early:ordered`) or `off:diag`. The model logs the mode and the
 layers once.
 
+- `B<d>` (DeepSeek-V3.2 family only, with `:early` and multiple 1) takes
+  the source selector's exact top-k as the target's prediction: no
+  predictor kernels run, and the prefetch starts at the source's top-k.
 - `S<d>` (DeepSeek-V3.2 family only) predicts from
   `input_layernorm_l(A_{l-d} / w_{l-d})`: layer l's norm of the residual
   that enters layer l - d, instead of layer l - d's attention input.
@@ -162,7 +165,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_DISTANCE_PATTERN = re.compile(r"^([AaSs])(\d+)$")
+_DISTANCE_PATTERN = re.compile(r"^([AaSsBb])(\d+)$")
 _MULTIPLE_PATTERN = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)$")
 _GATHER_ROWS_PATTERN = re.compile(r"^pgrows(\d+)$")
 _GATHER_ROWS = (1, 2, 4, 8)
@@ -206,6 +209,8 @@ class HiSparsePrefetchSpec:
     markers: bool = True
     # S<d>: renormalize the source's attention input with the target's norm.
     renorm: bool = False
+    # B<d>: the source selector's exact top-k is the prediction.
+    reuse_source: bool = False
     # Start the prefetch after the source layer's own exact copies.
     wait_source: bool = False
     # One predicted set per request from the max of its decode rows' scores.
@@ -223,7 +228,8 @@ class HiSparsePrefetchSpec:
     def name(self) -> str:
         if self.distance is None:
             return "off"
-        return f"{'S' if self.renorm else 'A'}{self.distance}"
+        kind = "B" if self.reuse_source else "S" if self.renorm else "A"
+        return f"{kind}{self.distance}"
 
     @property
     def predict(self) -> bool:
@@ -234,7 +240,7 @@ class HiSparsePrefetchSpec:
 
 
 def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | None:
-    """Parse `A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>]`
+    """Parse `A<d>|S<d>|B<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>]`
     followed by `[:wait|:early[:ordered|:ordered_exact]]`, or `off[:diag]`.
 
     None, an empty value and a plain `off` disable everything.
@@ -268,7 +274,7 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
     if distance is None or multiple is None or not flags <= _FLAGS:
         raise ValueError(
             f"VLLM_HISPARSE_PREFETCH={value!r}: expected "
-            "'A<d>|S<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>]"
+            "'A<d>|S<d>|B<d>:<multiple>[:all|:union][:diag][:nomark][:pgrows<r>]"
             "[:wait|:early[:ordered|:ordered_exact]]' or 'off:diag', e.g. "
             "'A4:2.0' or 'A4:1.25:all:early:pgrows2'."
         )
@@ -301,6 +307,15 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
     renorm = distance.group(1) in "Ss"
     if renorm and int(distance.group(2)) == 0:
         raise ValueError(f"VLLM_HISPARSE_PREFETCH={value!r}: S needs d >= 1.")
+    reuse_source = distance.group(1) in "Bb"
+    if reuse_source and (
+        "early" not in flags or "union" in flags or float(multiple.group(1)) != 1.0
+    ):
+        raise ValueError(
+            f"VLLM_HISPARSE_PREFETCH={value!r}: B<d> takes the source selector's "
+            "top-k at its top-k point: it needs ':early' and multiple 1, and "
+            "not ':union'."
+        )
     return HiSparsePrefetchSpec(
         int(distance.group(2)),
         float(multiple.group(1)),
@@ -308,6 +323,7 @@ def parse_hisparse_prefetch_spec(value: str | None) -> HiSparsePrefetchSpec | No
         diagnostics="diag" in flags,
         markers="nomark" not in flags,
         renorm=renorm,
+        reuse_source=reuse_source,
         wait_source="wait" in flags,
         union_rows="union" in flags,
         early="early" in flags,

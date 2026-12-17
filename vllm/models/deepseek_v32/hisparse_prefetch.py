@@ -835,6 +835,32 @@ class DeepseekV32HiSparsePrefetch:
         if done_event is not None:
             stream.wait_event(done_event)
         inputs = (hidden_states, positions)
+        if self.spec.reuse_source:
+            # B<d>: the source selector's exact top-k (in the shared top-k
+            # buffer until the target's indexer, which runs after the join in
+            # before_sublayer) is the prediction.
+            source = target.source_group
+            assert source is not None and source.attn.topk_indices_buffer is not None
+            source_topk = source.attn.topk_indices_buffer[:num_tokens]
+            with stream_context:
+                self._mark(group.selector_idx, MARK_PREDICTOR_START)
+                predicted = scratch.predicted
+                if self._rows == "all":
+                    predicted[:num_tokens].copy_(source_topk)
+                else:
+                    predicted[:num_requests].copy_(
+                        source_topk.unflatten(0, (num_requests, -1))[:, 0]
+                    )
+                self._mark(group.selector_idx, MARK_PREDICTOR_END)
+                target.ready_event.record(stream)
+            if predictor_stream is not None:
+                self._early_joins[group.selector_idx] = (target.ready_event, inputs)
+            launch = (target, mla_metadata, num_tokens, num_requests, scratch)
+            if self.spec.ordered or self.spec.ordered_exact:
+                self._deferred_copies = launch
+                return
+            self._launch_copies(*launch, order_event=None)
+            return
         with stream_context:
             self._mark(group.selector_idx, MARK_PREDICTOR_START)
             hidden_states = hidden_states[:num_tokens]
