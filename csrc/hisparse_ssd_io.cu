@@ -117,7 +117,9 @@ struct alignas(64) RingShared {
   volatile uint64_t clock_probe;  // GPU -> CPU: globaltimer for the offset
   uint64_t pad2[7];
   volatile uint64_t done[kNumSlots];  // CPU -> GPU: requests served per slot
-  // GPU globaltimer when the last wait on each slot started and finished.
+  // GPU globaltimer when the last submit to each slot started, and when the
+  // last wait on it started and finished.
+  volatile uint64_t submit_begin_ns[kNumSlots];
   volatile uint64_t wait_begin_ns[kNumSlots];
   volatile uint64_t wait_end_ns[kNumSlots];
   RingEntry ring[kRingCapacity];
@@ -180,6 +182,7 @@ __global__ void hisparse_ssd_submit_kernel(
   __shared__ uint32_t s_n;
   __shared__ bool s_ok;
   if (threadIdx.x == 0) {
+    shared->submit_begin_ns[slot] = global_timer_ns();
     const int64_t n = min(static_cast<int64_t>(max(*count, 0)), max_count);
     s_n = static_cast<uint32_t>(n);
     s_base = n > 0 ? atomicAdd(reserve, static_cast<unsigned long long>(n)) : 0;
@@ -729,11 +732,12 @@ int64_t hsd_trace(void* engine, int64_t* out, int64_t max_records) {
                                                                 max_records);
 }
 
-// GPU globaltimer when the last wait on `slot` started (which = 0) or saw the
-// slot complete (which = 1).
+// GPU globaltimer when the last wait on `slot` started (which = 0), saw the
+// slot complete (which = 1), or when the last submit to it started (which = 2).
 uint64_t hsd_wait_time(void* engine, int slot, int which) {
   auto* shared = static_cast<hisparse_ssd::Engine*>(engine)->shared();
   const int s = slot % hisparse_ssd::kNumSlots;
+  if (which == 2) return shared->submit_begin_ns[s];
   return which == 0 ? shared->wait_begin_ns[s] : shared->wait_end_ns[s];
 }
 

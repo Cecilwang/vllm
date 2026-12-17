@@ -214,14 +214,16 @@ class SSDIOEngine:
         n = self._lib.cdll.hsd_trace(self._handle, out.ctypes.data, max_records)
         return out[:n]
 
-    def wait_times(self, slot: int) -> tuple[int, int]:
-        """GPU globaltimer when the last wait on `slot` started and ended."""
+    def slot_times(self, slot: int) -> dict[str, int]:
+        """GPU globaltimer (ns) of the last submit to `slot` (start) and of
+        the last wait on it (start, and when it saw the slot complete)."""
         assert self._handle is not None
         cdll = self._lib.cdll
-        return (
-            int(cdll.hsd_wait_time(self._handle, slot, 0)),
-            int(cdll.hsd_wait_time(self._handle, slot, 1)),
-        )
+        return {
+            "submit_begin": int(cdll.hsd_wait_time(self._handle, slot, 2)),
+            "wait_begin": int(cdll.hsd_wait_time(self._handle, slot, 0)),
+            "wait_end": int(cdll.hsd_wait_time(self._handle, slot, 1)),
+        }
 
     def clock_offset_ns(self, device_tensor: torch.Tensor, samples: int = 32) -> int:
         """Host CLOCK_REALTIME minus GPU globaltimer, in ns (upper bound).
