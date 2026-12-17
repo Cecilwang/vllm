@@ -64,10 +64,10 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     all_context_pages_on_device: bool
     residency_updates: dict[str, HiSparseResidencyUpdate]
     # Experimental SSD tier: host blocks to write to SSD (host writer only),
-    # written blocks every rank now reads from SSD, and blocks allocated again
-    # whose SSD copies are stale.
+    # (block, file extent) pairs every rank now reads from SSD, and blocks
+    # allocated again whose SSD copies are stale.
     ssd_demotions: tuple[int, ...] = ()
-    ssd_activations: tuple[int, ...] = ()
+    ssd_activations: tuple[tuple[int, int], ...] = ()
     ssd_drops: tuple[int, ...] = ()
 
 
@@ -76,8 +76,8 @@ class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     enqueued_transfer_counts: dict[int, int]
     completed_transfer_counts: dict[int, int]
     completed_host_cow_dst_ids: tuple[int, ...] = ()
-    # Host blocks whose SSD copy the host writer finished.
-    ssd_written_blocks: tuple[int, ...] = ()
+    # (block, file extent) pairs whose SSD copy the host writer finished.
+    ssd_written_blocks: tuple[tuple[int, int], ...] = ()
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, HiSparseConnectorWorkerMetadata)
@@ -209,7 +209,7 @@ class HiSparseConnectorScheduler:
                 ),
             )
         ssd_demotions: tuple[int, ...] = ()
-        ssd_activations: tuple[int, ...] = ()
+        ssd_activations: tuple[tuple[int, int], ...] = ()
         ssd_drops: tuple[int, ...] = ()
         if self.ssd_placement is not None:
             host_pool = self.coordinator.get_host_block_pool()

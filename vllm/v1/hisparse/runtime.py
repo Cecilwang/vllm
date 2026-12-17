@@ -980,20 +980,28 @@ class HiSparseRuntime:
         if plan is None or self.ssd is None:
             return None
         shared = group.shared_topk
+        tier = self.ssd.tier
         plan.plan(
             shared.swap_host_physical_rows[shared_rows],
             shared.swap_device_physical_rows[shared_rows],
             shared.swap_counts[shared_rows],
-            self.ssd.tier.resident,
+            tier.extent_of,
         )
         plan.planned_rows = shared_rows
+        if self.backend.is_current_stream_capturing():
+            tier.captured_plans += 1
+        else:
+            tier.eager_plans += 1
         return plan
 
     def _swap_ssd_rows(self, plan: HiSparseSSDReadPlan, shared_rows: slice) -> None:
         """Wait for this layer's SSD reads and copy them into the hot buffer."""
         assert self.ssd is not None
+        num_rows = shared_rows.stop - shared_rows.start
         self.ssd.wait()
-        self.ssd.gather(self, plan, shared_rows.stop - shared_rows.start)
+        self.ssd.gather(self, plan, num_rows)
+        if self.ssd.tier.config.verify:
+            self.ssd.verify(self, plan, num_rows)
 
     def _resolve_and_stage_group(
         self,

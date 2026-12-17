@@ -4,7 +4,8 @@
 
 The library (the SSD tier's ``io_library``, built from that file) exposes
 CUDA ops ``torch.ops._hisparse_ssd.hisparse_ssd_submit``,
-``hisparse_ssd_wait`` and ``hisparse_ssd_clock``, and a small C ABI
+``hisparse_ssd_wait``, ``hisparse_ssd_clock`` and ``hisparse_ssd_verify``,
+and a small C ABI
 (``hsd_*``) for the engine that owns the request ring and serves it.
 """
 
@@ -193,6 +194,29 @@ class SSDIOEngine:
     def wait(self, expected: torch.Tensor, slot: int) -> None:
         """Make the current stream wait for every read submitted to `slot`."""
         self._lib.ops.hisparse_ssd_wait(expected, self.ring_ptr, slot)
+
+    def verify(
+        self,
+        host_cache: torch.Tensor,
+        hot_cache: torch.Tensor,
+        host_rows: torch.Tensor,
+        dst_rows: torch.Tensor,
+        counts: torch.Tensor,
+        stats: torch.Tensor,
+        checked_index: int,
+        mismatch_index: int,
+    ) -> None:
+        """Count compact entries whose hot row differs from the host row."""
+        self._lib.ops.hisparse_ssd_verify(
+            host_cache,
+            hot_cache,
+            host_rows,
+            dst_rows,
+            counts,
+            stats,
+            checked_index,
+            mismatch_index,
+        )
 
     def submit_host(self, reqs: np.ndarray, slot: int) -> int:
         """CPU-side submit with the kernel's protocol; returns an error code."""

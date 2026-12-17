@@ -34,6 +34,7 @@ from vllm.v1.hisparse.runtime import (
     initialize_hisparse_runtime_buffers,
     release_pinned_state,
 )
+from vllm.v1.hisparse.ssd import attach_hisparse_ssd_tier, drop_hisparse_ssd_tier
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
@@ -243,8 +244,13 @@ def init_hisparse_kv_cache(
             cache_handles,
             max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
         )
+        # Before CUDA graph capture: captured decode graphs read SSD.
+        attach_hisparse_ssd_tier(
+            vllm_config, kv_cache_config, forward_context, cache_handles, host_pool
+        )
         return kv_caches
     except Exception:
+        drop_hisparse_ssd_tier(vllm_config)
         release_pinned_state(host_pool.pinned, host_pool.shared_region)
         unbind_hisparse_caches(forward_context)
         drop_hisparse_host_pool(vllm_config)

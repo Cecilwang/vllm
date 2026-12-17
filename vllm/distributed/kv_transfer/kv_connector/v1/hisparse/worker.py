@@ -40,10 +40,9 @@ from vllm.v1.hisparse.runtime import (
     update_hisparse_residency,
 )
 from vllm.v1.hisparse.ssd import (
-    HiSparseSSDConfig,
-    HiSparseSSDLayer,
     HiSparseSSDTier,
-    hisparse_ssd_file_name,
+    drop_hisparse_ssd_tier,
+    get_hisparse_ssd_tier,
 )
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
@@ -378,7 +377,22 @@ class HiSparseConnectorWorker:
         self._metrics_event = torch.Event()
         self._metrics_pending = False
         self._init_dma()
-        self.ssd_tier = self._create_ssd_tier(host_leader_rank, device)
+        # Built with the caches, before CUDA graph capture (see binding).
+        self.ssd_tier = get_hisparse_ssd_tier(self.vllm_config)
+        self._ssd_capture_checked = False
+        if hisparse_ssd_config(self.vllm_config.kv_transfer_config) is not None:
+            if self.ssd_tier is None:
+                raise RuntimeError(
+                    "HiSparse SSD tier: the ssd option is set, but the tier was "
+                    "not built with the HiSparse caches."
+                )
+            if self.ssd_tier.is_writer != self.is_host_writer:
+                raise RuntimeError("HiSparse SSD tier: host writer mismatch.")
+            if self.kv_sharing_handles:
+                logger.warning(
+                    "HiSparse SSD tier: %d KV-sharing layers read the host copy.",
+                    len(self.kv_sharing_handles),
+                )
         if self.is_host_writer:
             for layer_index, handle in enumerate(cache_handles):
                 # Draft layers are mirrored once in the next start_step instead.
@@ -388,53 +402,8 @@ class HiSparseConnectorWorker:
                     )
         self._initialized = True
 
-    def _create_ssd_tier(
-        self, host_leader_rank: int, device: torch.device
-    ) -> HiSparseSSDTier | None:
-        """Build the opt-in SSD tier (the HiSparseConnector `ssd` option)."""
-        raw = hisparse_ssd_config(self.vllm_config.kv_transfer_config)
-        if raw is None:
-            return None
-        config = HiSparseSSDConfig.from_dict(raw)
-        tp_size = get_tp_group().world_size
-        if tp_size > 1 and self.shared_host_region is None:
-            raise ValueError(
-                "The HiSparse SSD tier needs one host pool per node (MLA with "
-                "a shared host pool) or a single TP rank."
-            )
-        if self.kv_sharing_handles:
-            logger.warning(
-                "HiSparse SSD tier: %d KV-sharing layers read the host copy.",
-                len(self.kv_sharing_handles),
-            )
-        parallel = self.vllm_config.parallel_config
-        tier = HiSparseSSDTier(
-            config,
-            host_caches=[cache.runtime.host_cache for cache in self.cache_handles],
-            block_size=self.kernel_block_size,
-            num_host_blocks=self.host_num_blocks,
-            device=device,
-            file_name=hisparse_ssd_file_name(
-                self.vllm_config.instance_id,
-                parallel.data_parallel_index,
-                host_leader_rank,
-            ),
-            is_writer=self.is_host_writer,
-            barrier=get_tp_group().barrier if tp_size > 1 else None,
-            rank=get_tensor_model_parallel_rank(),
-        )
-        for layer, cache in enumerate(self.cache_handles):
-            cache.runtime.ssd = HiSparseSSDLayer(tier, layer)
-        for runtime in self.leader_runtimes:
-            shared = runtime.index_group.shared_topk
-            max_rows, top_k = shared.swap_host_physical_rows.shape
-            runtime.index_group.ssd_plan = tier.create_plan(
-                max_rows=max_rows, top_k=top_k
-            )
-        return tier
-
-    def take_ssd_written(self) -> list[int]:
-        """Host blocks whose SSD copies this worker finished writing."""
+    def take_ssd_written(self) -> list[tuple[int, int]]:
+        """(block, extent) pairs whose SSD copies this worker finished writing."""
         if self.ssd_tier is None:
             return []
         return self.ssd_tier.take_written()
@@ -518,6 +487,10 @@ class HiSparseConnectorWorker:
         ]
         self._pending_invalid_block_ids.extend(metadata.host_block_ids)
         if self.ssd_tier is not None:
+            if num_tokens and not self._ssd_capture_checked:
+                # Graph capture is over once the scheduler sends work.
+                self.ssd_tier.check_capture(self.vllm_config)
+                self._ssd_capture_checked = True
             self.ssd_tier.start_step(
                 metadata.ssd_drops,
                 metadata.ssd_activations,
@@ -1075,7 +1048,7 @@ class HiSparseConnectorWorker:
         if self.dma_stream is not None:
             self.dma_stream.synchronize()
         if self.ssd_tier is not None:
-            self.ssd_tier.shutdown()
+            drop_hisparse_ssd_tier(self.vllm_config)
             self.ssd_tier = None
         release_pinned_state(
             self.pinned_host_pools,

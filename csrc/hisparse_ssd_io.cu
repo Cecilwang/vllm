@@ -267,6 +267,55 @@ __global__ void hisparse_ssd_clock_kernel(RingShared* shared) {
   __threadfence_system();
 }
 
+// Verify mode: compare each compact SSD entry's hot row (just gathered from
+// staging) with its host row (the shadow copy). Adds the entries checked to
+// stats[checked] and the rows that differ to stats[mismatch]. One warp per
+// entry; rows are 16-byte multiples.
+__global__ void hisparse_ssd_verify_kernel(
+    const char* __restrict__ host_cache, const char* __restrict__ hot_cache,
+    const int32_t* __restrict__ host_rows, const int32_t* __restrict__ dst_rows,
+    const int32_t* __restrict__ counts, unsigned long long* __restrict__ stats,
+    int64_t checked_index, int64_t mismatch_index, int64_t num_host_rows,
+    int64_t num_hot_rows, int64_t row_bytes, int64_t hot_block_stride,
+    int32_t hot_block_size, int32_t top_k, int32_t num_rows) {
+  const int warps = blockDim.x / 32;
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int col_start = blockIdx.y * warps + warp;
+  const int col_stride = gridDim.y * warps;
+  unsigned long long checked = 0;
+  unsigned long long mismatched = 0;
+  for (int row = blockIdx.x; row < num_rows; row += gridDim.x) {
+    const int n = min(max(counts[row], 0), top_k);
+    const int64_t base = static_cast<int64_t>(row) * top_k;
+    for (int col = col_start; col < n; col += col_stride) {
+      const int32_t g = host_rows[base + col];
+      const int32_t d = dst_rows[base + col];
+      bool differ = g < 0 || d < 0 || g >= num_host_rows || d >= num_hot_rows;
+      if (!differ) {
+        const uint4* a = reinterpret_cast<const uint4*>(
+            host_cache + static_cast<int64_t>(g) * row_bytes);
+        const uint4* b = reinterpret_cast<const uint4*>(
+            hot_cache +
+            static_cast<int64_t>(d / hot_block_size) * hot_block_stride +
+            static_cast<int64_t>(d % hot_block_size) * row_bytes);
+        for (int64_t i = lane; i < row_bytes / 16; i += 32) {
+          const uint4 x = a[i];
+          const uint4 y = b[i];
+          differ |= x.x != y.x || x.y != y.y || x.z != y.z || x.w != y.w;
+        }
+      }
+      differ = __any_sync(0xffffffffu, differ);
+      checked += 1;
+      mismatched += differ ? 1 : 0;
+    }
+  }
+  if (lane == 0 && checked > 0) {
+    atomicAdd(stats + checked_index, checked);
+    if (mismatched > 0) atomicAdd(stats + mismatch_index, mismatched);
+  }
+}
+
 struct Region {
   uint64_t base;
   uint64_t bytes;
@@ -796,6 +845,24 @@ void check_launch(const char* what) {
                   " launch failed: ", cudaGetErrorString(launch_error));
 }
 
+// Device address of a pinned CPU tensor, or nullptr if it is not pinned (as
+// in hisparse_kernels.cu).
+const char* pinned_device_pointer(const torch::stable::Tensor& tensor) {
+  if (!tensor.device().is_cpu()) return nullptr;
+  cudaPointerAttributes attributes{};
+  if (cudaPointerGetAttributes(&attributes, tensor.const_data_ptr()) !=
+      cudaSuccess) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  if (attributes.type != cudaMemoryTypeHost) return nullptr;
+  #ifdef USE_ROCM
+  return static_cast<const char*>(attributes.devicePointer);
+  #else
+  return static_cast<const char*>(tensor.const_data_ptr());
+  #endif
+}
+
 }  // namespace
 
 // Submit reqs[:count] (int64 [N, 3], count int32 [1] read on the device) to
@@ -863,6 +930,70 @@ void hisparse_ssd_clock(torch::stable::Tensor const& device_tensor,
   check_launch("clock");
 }
 
+// Verify mode (see hisparse_ssd_verify_kernel). host_cache: pinned CPU
+// [rows, width]; hot_cache: CUDA [blocks, block_size, width]; host_rows,
+// dst_rows: int32 [R, top_k] compact entries, counts: int32 [R]; stats: int64.
+void hisparse_ssd_verify(torch::stable::Tensor const& host_cache,
+                         torch::stable::Tensor const& hot_cache,
+                         torch::stable::Tensor const& host_rows,
+                         torch::stable::Tensor const& dst_rows,
+                         torch::stable::Tensor const& counts,
+                         torch::stable::Tensor& stats, int64_t checked_index,
+                         int64_t mismatch_index) {
+  const char* host_ptr = pinned_device_pointer(host_cache);
+  STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
+  STD_TORCH_CHECK(hot_cache.is_cuda() && hot_cache.dim() == 3,
+                  "hot_cache must be CUDA [num_blocks, block_size, width]");
+  const auto hot_element = static_cast<int64_t>(hot_cache.element_size());
+  const int64_t row_bytes = hot_cache.size(-1) * hot_element;
+  const int64_t hot_block_stride = hot_cache.stride(0) * hot_element;
+  STD_TORCH_CHECK(row_bytes % 16 == 0 &&
+                      hot_cache.stride(1) * hot_element == row_bytes &&
+                      hot_block_stride % 16 == 0,
+                  "hot-cache rows must be contiguous 16-byte multiples");
+  STD_TORCH_CHECK(host_cache.dim() == 2 && host_cache.is_contiguous() &&
+                      host_cache.size(1) *
+                              static_cast<int64_t>(host_cache.element_size()) ==
+                          row_bytes,
+                  "host_cache must be contiguous [rows, width] like hot_cache");
+  STD_TORCH_CHECK(
+      host_rows.is_cuda() && dst_rows.is_cuda() && counts.is_cuda() &&
+          host_rows.scalar_type() == torch::headeronly::ScalarType::Int &&
+          dst_rows.scalar_type() == torch::headeronly::ScalarType::Int &&
+          counts.scalar_type() == torch::headeronly::ScalarType::Int &&
+          host_rows.dim() == 2 && dst_rows.dim() == 2 &&
+          host_rows.size(0) == dst_rows.size(0) &&
+          host_rows.size(1) == dst_rows.size(1) &&
+          counts.numel() >= host_rows.size(0) && host_rows.is_contiguous() &&
+          dst_rows.is_contiguous() && counts.is_contiguous(),
+      "verify plan must be matching contiguous int32 CUDA tensors");
+  STD_TORCH_CHECK(
+      stats.is_cuda() &&
+          stats.scalar_type() == torch::headeronly::ScalarType::Long &&
+          stats.is_contiguous() && checked_index >= 0 &&
+          checked_index < stats.numel() && mismatch_index >= 0 &&
+          mismatch_index < stats.numel(),
+      "verify stats must be int64 CUDA with both indices");
+  const auto num_rows = static_cast<int32_t>(host_rows.size(0));
+  const auto top_k = static_cast<int32_t>(host_rows.size(1));
+  if (num_rows == 0 || top_k == 0) return;
+  constexpr int kTargetBlocks = 64;
+  const dim3 grid(std::min(num_rows, kTargetBlocks),
+                  std::min(8, std::max(1, kTargetBlocks / num_rows)));
+  const auto hot_block_size = static_cast<int32_t>(hot_cache.size(1));
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      hot_cache.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  hisparse_ssd::hisparse_ssd_verify_kernel<<<grid, 256, 0, stream>>>(
+      host_ptr, static_cast<const char*>(hot_cache.const_data_ptr()),
+      host_rows.const_data_ptr<int32_t>(), dst_rows.const_data_ptr<int32_t>(),
+      counts.const_data_ptr<int32_t>(),
+      static_cast<unsigned long long*>(stats.mutable_data_ptr()), checked_index,
+      mismatch_index, host_cache.size(0), hot_cache.size(0) * hot_block_size,
+      row_bytes, hot_block_stride, hot_block_size, top_k, num_rows);
+  check_launch("verify");
+}
+
   #ifndef HISPARSE_SSD_NS
     #define HISPARSE_SSD_NS _hisparse_ssd
   #endif
@@ -878,12 +1009,18 @@ HISPARSE_SSD_LIBRARY(HISPARSE_SSD_NS, ops) {
       "                    Tensor! expected, int ring_ptr, int slot) -> ()");
   ops.def("hisparse_ssd_wait(Tensor expected, int ring_ptr, int slot) -> ()");
   ops.def("hisparse_ssd_clock(Tensor device_tensor, int ring_ptr) -> ()");
+  ops.def(
+      "hisparse_ssd_verify(Tensor host_cache, Tensor hot_cache,"
+      "                    Tensor host_rows, Tensor dst_rows, Tensor counts,"
+      "                    Tensor! stats, int checked_index,"
+      "                    int mismatch_index) -> ()");
 }
 
 HISPARSE_SSD_LIBRARY_IMPL(HISPARSE_SSD_NS, CUDA, ops) {
   ops.impl("hisparse_ssd_submit", TORCH_BOX(&hisparse_ssd_submit));
   ops.impl("hisparse_ssd_wait", TORCH_BOX(&hisparse_ssd_wait));
   ops.impl("hisparse_ssd_clock", TORCH_BOX(&hisparse_ssd_clock));
+  ops.impl("hisparse_ssd_verify", TORCH_BOX(&hisparse_ssd_verify));
 }
 
 #endif  // HISPARSE_SSD_NO_TORCH

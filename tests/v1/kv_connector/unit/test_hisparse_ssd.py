@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import CUDAGraphMode
 from vllm.config.kv_transfer import (
     KVTransferConfig,
     hisparse_host_pool_gib,
@@ -33,6 +34,7 @@ from vllm.v1.hisparse.ssd import (
     HiSparseSSDPlacement,
     HiSparseSSDReadPlan,
     HiSparseSSDSpace,
+    HiSparseSSDTier,
     SSDReadGeometry,
     execute_requests,
 )
@@ -53,6 +55,12 @@ def test_config_defaults_and_validation():
     assert config.read_alignment == 4096 and config.io_threads == 32
     assert config.io_mode == "threads" and config.trace_entries == 0
     assert config.max_file_gib == 64.0 and config.min_free_gib == 200.0
+    assert config.verify is False and config.stats_interval_s == 2.0
+    assert _config(verify=True).verify is True
+    with pytest.raises(ValueError, match="verify"):
+        _config(verify="yes")
+    with pytest.raises(ValueError, match="stats_interval_s"):
+        _config(stats_interval_s=0)
     assert _config(io_mode="aio").io_mode == "aio"
     assert _config(io_mode="aio_spin").io_mode == "aio_spin"
     with pytest.raises(ValueError, match="io_mode"):
@@ -112,11 +120,12 @@ def test_metadata_defaults_leave_the_tier_off():
     assert metadata.ssd_demotions == metadata.ssd_activations == ()
     assert metadata.ssd_drops == ()
     first = HiSparseConnectorWorkerMetadata({1: 1}, {}, ())
-    second = HiSparseConnectorWorkerMetadata({1: 1}, {2: 1}, (), (5, 7))
+    second = HiSparseConnectorWorkerMetadata({1: 1}, {2: 1}, (), ((5, 0), (7, 1)))
     merged = first.aggregate(second)
     assert isinstance(merged, HiSparseConnectorWorkerMetadata)
     assert merged.enqueued_transfer_counts == {1: 2}
-    assert sorted(merged.ssd_written_blocks) == [5, 7]
+    # (block, extent) pairs from the host writer.
+    assert sorted(merged.ssd_written_blocks) == [(5, 0), (7, 1)]
 
 
 @pytest.mark.parametrize(
@@ -147,7 +156,11 @@ def test_geometry_rejects_unaligned_pages():
 
 
 class _Pool:
-    """A host pool, its SSD image in a file, and the hot buffer."""
+    """A host pool, its SSD image in a file, and the hot buffer.
+
+    Block b's page is in file extent `extents[b]`, a permutation, so a plan
+    that used the block id as the extent would read the wrong page.
+    """
 
     def __init__(self, tmp_path, *, num_layers, num_blocks, alignment, seed=0):
         self.geometry = SSDReadGeometry(
@@ -160,12 +173,19 @@ class _Pool:
         self.host = generator.integers(
             0, 256, (num_layers, num_blocks * BLOCK_SIZE, ROW_BYTES), dtype=np.uint8
         )
+        self.extents = generator.permutation(num_blocks).astype(np.int32)
         image = self.host.reshape(num_layers, num_blocks, BLOCK_SIZE * ROW_BYTES)
+        by_extent = np.empty_like(image.transpose(1, 0, 2))
+        by_extent[self.extents] = image.transpose(1, 0, 2)
         self.path = os.path.join(tmp_path, "ssd.bin")
         with open(self.path, "wb") as f:
-            f.write(np.ascontiguousarray(image.transpose(1, 0, 2)).tobytes())
+            f.write(np.ascontiguousarray(by_extent).tobytes())
         self.num_blocks = num_blocks
         self.num_layers = num_layers
+
+    def extent_of(self, resident):
+        """The tier's extent table for the blocks marked in `resident`."""
+        return torch.from_numpy(np.where(resident != 0, self.extents, -1))
 
 
 def _swap_plan(generator, num_rows, top_k, num_host_rows, shared):
@@ -193,7 +213,7 @@ def _run_plan(pool, plan, host, device, counts, resident):
     host_t = torch.from_numpy(host.copy())
     device_t = torch.from_numpy(device.copy())
     counts_t = torch.from_numpy(counts.copy())
-    plan.plan(host_t, device_t, counts_t, torch.from_numpy(resident))
+    plan.plan(host_t, device_t, counts_t, pool.extent_of(resident))
     num_rows, top_k = host.shape
     geometry = pool.geometry
     count = int(plan.io_count.item())
@@ -218,9 +238,29 @@ def _run_plan(pool, plan, host, device, counts, resident):
                 ssd_device = plan.ssd_device_rows(num_rows)
                 for i in range(int(plan.ssd_counts[r])):
                     hot[layer, ssd_device[r, i]] = staging[ssd_rows[r, i]]
+            # Verify mode (hisparse_ssd_verify): each SSD row against its
+            # host copy.
+            checked, mismatched = _verify(pool, plan, hot, layer, num_rows)
+            plan.stats[_STAT["verify_checked"]] += checked
+            plan.stats[_STAT["verify_mismatch"]] += mismatched
     finally:
         os.close(fd)
     return hot, host_t, device_t, counts_t
+
+
+_STAT = {name: i for i, name in enumerate(SSD_STAT_NAMES)}
+
+
+def _verify(pool, plan, hot, layer, num_rows):
+    host_rows = plan.ssd_host_rows(num_rows)
+    device_rows = plan.ssd_device_rows(num_rows)
+    checked = mismatched = 0
+    for r in range(num_rows):
+        for i in range(int(plan.ssd_counts[r])):
+            checked += 1
+            row = pool.host[layer, int(host_rows[r, i])]
+            mismatched += int(not np.array_equal(hot[layer, device_rows[r, i]], row))
+    return checked, mismatched
 
 
 def _check_requests(requests, geometry, base, staging_bytes, plan):
@@ -286,9 +326,12 @@ def test_plan_reads_match_host_rows(tmp_path, alignment, window, seed):
         for r in range(num_rows)
         for i in range(counts[r])
     )
-    assert stats["ssd_entries"] == on_ssd == stats["ssd_served_entries"]
+    assert stats["ssd_entries"] == on_ssd == stats["ssd_served_entries"] > 0
     assert stats["ssd_overflow_entries"] == 0
     assert stats["ssd_reads"] == int(plan.io_count.item()) <= stats["ssd_unique_rows"]
+    assert stats["swap_entries"] == int(counts.sum())
+    assert stats["verify_checked"] == on_ssd * pool.num_layers
+    assert stats["verify_mismatch"] == 0
     # The entry hash does not depend on the order of a row's entries.
     shuffled = HiSparseSSDReadPlan(
         pool.geometry,
@@ -307,7 +350,7 @@ def test_plan_reads_match_host_rows(tmp_path, alignment, window, seed):
         torch.from_numpy(host),
         torch.from_numpy(device),
         torch.from_numpy(counts.copy()),
-        torch.from_numpy(resident),
+        pool.extent_of(resident),
     )
     hash_index = SSD_STAT_NAMES.index("swap_entry_hash")
     assert int(shuffled.stats[hash_index]) == stats["swap_entry_hash"] != 0
@@ -316,6 +359,38 @@ def test_plan_reads_match_host_rows(tmp_path, alignment, window, seed):
         for i in range(int(counts_t[r])):
             assert resident[int(host_t[r, i]) // BLOCK_SIZE] == 0
         assert int(counts_t[r]) + int(plan.ssd_counts[r]) == counts[r]
+
+
+def test_verify_counts_rows_that_differ_from_the_host_copy(tmp_path):
+    """Negative control: a corrupted SSD row shows up as a verify mismatch."""
+    pool = _Pool(tmp_path, num_layers=2, num_blocks=4, alignment=512, seed=4)
+    top_k = 8
+    rows = [64 + 1, 64 + 2, 64 + 40, 128 + 7]  # blocks 1 and 2
+    host = np.full((1, top_k), -1, dtype=np.int32)
+    host[0, : len(rows)] = rows
+    device = np.arange(top_k, dtype=np.int32)[None, :]
+    counts = np.array([len(rows)], dtype=np.int32)
+    resident = np.array([0, 1, 1, 0], dtype=np.uint8)
+    # Flip one byte of row 64 + 40 (block 1) of layer 1 in the file.
+    geometry = pool.geometry
+    offset = geometry.file_offset(int(pool.extents[1]), 1, 40) + 17
+    with open(pool.path, "r+b") as f:
+        f.seek(offset)
+        byte = f.read(1)[0]
+        f.seek(offset)
+        f.write(bytes([byte ^ 0xFF]))
+    plan = HiSparseSSDReadPlan(
+        geometry,
+        max_rows=1,
+        top_k=top_k,
+        staging_slots=64,
+        read_window_rows=16,
+        device="cpu",
+    )
+    _run_plan(pool, plan, host, device, counts, resident)
+    stats = dict(zip(SSD_STAT_NAMES, plan.stats.tolist()))
+    assert stats["verify_checked"] == len(rows) * pool.num_layers
+    assert stats["verify_mismatch"] == 1
 
 
 def test_plan_packs_neighbours_into_one_read(tmp_path):
@@ -431,23 +506,24 @@ def test_placement_demotes_sealed_synced_pages():
         (),
         (),
     )
-    # Written pages become readable in the next step; reallocated ones never.
-    placement.on_written([101, 102, 103])
+    # Written pages become readable in the next step, with the extent the
+    # writer gave them; reallocated ones never.
+    placement.on_written([(101, 7), (102, 0), (103, 2)])
     assert placement.take_step(coordinator, ["a"], [102, 500]) == (
         (),
-        (101, 103),
+        ((101, 7), (103, 2)),
         (102,),
     )
-    assert placement.resident == {101, 103}
+    assert placement.resident == {101: 7, 103: 2}
     # Allocating a resident block again drops its SSD copy.
     assert placement.take_step(coordinator, ["a"], [101]) == ((), (), (101,))
-    assert placement.resident == {103}
+    assert placement.resident == {103: 2}
     # A write report for a reallocated block is ignored.
-    placement.on_written([102])
+    placement.on_written([(102, 0)])
     assert placement.take_step(coordinator, ["a"], []) == ((), (), ())
     # A pending write of a reallocated block is dropped too.
     assert placement.take_step(coordinator, ["a"], [104]) == ((), (), (104,))
-    placement.on_written([104])
+    placement.on_written([(104, 1)])
     assert placement.take_step(coordinator, ["a"], [])[1] == ()
 
 
@@ -489,13 +565,13 @@ def test_placement_skips_pages_already_on_ssd():
     coordinator = _coordinator({"a": [1, 2, 3, 4, 5, 6]}, {"a": 6})
     demoted, _, _ = placement.take_step(coordinator, ["a"], [])
     assert demoted == (1, 2, 3, 4)
-    placement.on_written(demoted)
+    placement.on_written([(block, i) for i, block in enumerate(demoted)])
     placement.take_step(coordinator, ["a"], [])
     placement.forget_request("a")
     coordinator = _coordinator({"b": [1, 2, 3, 4, 7, 8, 9, 10]}, {"b": 8})
     demoted, activated, drops = placement.take_step(coordinator, ["b"], [7, 8, 9, 10])
     assert demoted == (7, 8) and activated == () and drops == ()
-    assert placement.resident == {1, 2, 3, 4}
+    assert placement.resident == {1: 0, 2: 1, 3: 2, 4: 3}
 
 
 def _test_dir():
@@ -506,7 +582,15 @@ def _statvfs(free_bytes):
     return lambda path: SimpleNamespace(f_bavail=free_bytes // 4096, f_frsize=4096)
 
 
-def test_space_guard_caps_the_file_and_keeps_free_space():
+class _Event:
+    def __init__(self):
+        self.done = False
+
+    def query(self):
+        return self.done
+
+
+def test_space_caps_pages_on_ssd_and_reuses_extents():
     extent = 5 * 2**20
     with pytest.raises(ValueError, match="min_free_gib"):
         HiSparseSSDSpace(
@@ -524,14 +608,74 @@ def test_space_guard_caps_the_file_and_keeps_free_space():
         min_free_bytes=50 * extent,
         statvfs=lambda path: SimpleNamespace(f_bavail=free[0] // 4096, f_frsize=4096),
     )
-    assert space.admit(1) and space.admit(2) and space.admit(3)
-    assert not space.admit(4)  # file cap: 3 extents
-    assert space.admit(2)  # rewriting a written extent takes no new space
-    assert space.used_bytes == 3 * extent and space.refused == 1
-    space.max_extents = 10
+    assert [space.allocate(b) for b in (10, 11, 12)] == [0, 1, 2]
+    assert space.allocate(13) is None  # 3 pages on SSD: the cap
+    assert space.allocate(11) == 1  # a block keeps its extent
+    assert space.used_bytes == space.file_bytes == 3 * extent
+    assert space.refused == 1
+    # Block 11 is given out again: its extent is free once the steps that may
+    # still read the old page are done.
+    event = _Event()
+    space.release([11], after=event)
+    assert space.used_bytes == 2 * extent
+    assert space.allocate(13) is None
+    event.done = True
+    assert space.allocate(13) == 1 and space.reused == 1
+    # A write that lost its block (dropped while written) gives it back now.
+    space.release([13])
+    assert space.allocate(14) == 1 and space.reused == 2
+    # 100 more blocks over time, never more than 3 extents of disk space.
+    owned = [10, 12, 14]
+    for block in range(100, 200):
+        space.release([owned.pop(0)])
+        assert space.allocate(block) is not None
+        owned.append(block)
+    assert space.file_bytes == space.used_bytes == 3 * extent
+    assert space.reused == 102
+    # Releasing an unknown block is a no-op.
+    space.release([999], after=_Event())
+
+
+def test_space_takes_new_extents_only_with_free_disk_space():
+    extent = 5 * 2**20
+    free = [100 * extent]
+    space = HiSparseSSDSpace(
+        "/x",
+        extent_bytes=extent,
+        max_bytes=10 * extent,
+        min_free_bytes=50 * extent,
+        statvfs=lambda path: SimpleNamespace(f_bavail=free[0] // 4096, f_frsize=4096),
+    )
+    assert space.allocate(1) == 0 and space.allocate(2) == 1
     free[0] = 50 * extent  # another writer filled the disk
-    assert not space.admit(5)
-    assert space.refused == 2
+    assert space.allocate(3) is None and space.refused == 1
+    # An extent written before takes no new space.
+    space.release([2])
+    assert space.allocate(3) == 1
+
+
+def _capture_config(mode, enforce_eager=False):
+    return SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        model_config=SimpleNamespace(enforce_eager=enforce_eager),
+    )
+
+
+def test_capture_check_fails_without_ssd_reads_in_full_decode_graphs():
+    tier = SimpleNamespace(captured_plans=0)
+    for mode in (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY):
+        with pytest.raises(RuntimeError, match="without SSD reads"):
+            HiSparseSSDTier.check_capture(tier, _capture_config(mode))
+    # No full decode graphs: decode runs eagerly and reads SSD.
+    HiSparseSSDTier.check_capture(tier, _capture_config(CUDAGraphMode.PIECEWISE))
+    HiSparseSSDTier.check_capture(tier, _capture_config(CUDAGraphMode.NONE))
+    HiSparseSSDTier.check_capture(
+        tier, _capture_config(CUDAGraphMode.FULL_AND_PIECEWISE, enforce_eager=True)
+    )
+    tier.captured_plans = 22
+    HiSparseSSDTier.check_capture(
+        tier, _capture_config(CUDAGraphMode.FULL_AND_PIECEWISE)
+    )
 
 
 @pytest.mark.skipif(
@@ -563,7 +707,7 @@ def test_engine_serves_planned_reads(alignment, io_mode):
         host_t = torch.from_numpy(host.copy())
         device_t = torch.from_numpy(device.copy())
         counts_t = torch.from_numpy(counts.copy())
-        plan.plan(host_t, device_t, counts_t, torch.from_numpy(resident))
+        plan.plan(host_t, device_t, counts_t, pool.extent_of(resident))
         count = int(plan.io_count.item())
         assert count > 0
         staging_bytes = plan.staging_slots * pool.geometry.slot_bytes
@@ -600,12 +744,14 @@ def test_engine_serves_planned_reads(alignment, io_mode):
             view = staging.numpy().reshape(pool.num_layers, -1, ROW_BYTES)
             ssd_rows = plan.ssd_rows(num_rows)
             ssd_device = plan.ssd_device_rows(num_rows)
+            ssd_host = plan.ssd_host_rows(num_rows)
             served = 0
             for layer in range(pool.num_layers):
                 for r in range(num_rows):
                     for i in range(int(plan.ssd_counts[r])):
                         # _swap_plan puts entry j of row r at hot row r * top_k + j.
                         row = host[r, int(ssd_device[r, i]) - r * top_k]
+                        assert int(ssd_host[r, i]) == row
                         np.testing.assert_array_equal(
                             view[layer, ssd_rows[r, i]], pool.host[layer, row]
                         )
