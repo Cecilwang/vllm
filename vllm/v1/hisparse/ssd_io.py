@@ -30,8 +30,9 @@ IO_OP_READ = 0
 IO_OP_WRITE = 1
 IO_OP_SHIFT = 48
 IO_FILE_SHIFT = 56
-# io_mode values of the engine.
-IO_MODES = {"threads": 0, "aio": 1}
+# io_mode values of the engine. "aio_spin" spins while reads are in flight
+# (experiments only: slow in a VM, G1 r2).
+IO_MODES = {"threads": 0, "aio": 1, "aio_spin": 2}
 # Columns of `SSDIOEngine.trace` (TraceRecord in csrc/hisparse_ssd_io.cu):
 # ring position; stamp time (GPU globaltimer, or host clock for submit_host);
 # host times taken off the ring, submitted and completed (CLOCK_REALTIME, ns);
@@ -113,10 +114,11 @@ class SSDIOEngine:
     Requests are int64 rows ``[file offset, host address, len | op << 48 |
     file index << 56]``. Offsets, lengths and host addresses must suit
     O_DIRECT on the files' filesystem; host addresses must lie in a region
-    added with `add_region`. With io_mode "aio" one thread takes, submits and
-    reaps every request; with "threads" a poller hands them to `num_threads`
-    pread threads. The serving thread spins for `poll_spin_us` after its last
-    request before it sleeps in 20 us steps.
+    added with `add_region`. With io_mode "threads" (default) a poller hands
+    the requests to `num_threads` pread threads; with "aio" one thread takes,
+    submits and reaps every request with Linux AIO, and sleeps in io_getevents
+    while reads are in flight. The poller spins for `poll_spin_us` after its
+    last request before it sleeps in 20 us steps.
     """
 
     def __init__(
@@ -127,7 +129,7 @@ class SSDIOEngine:
         num_threads: int,
         writable: bool = False,
         cuda_mapped: bool = True,
-        io_mode: str = "aio",
+        io_mode: str = "threads",
         poll_spin_us: int = 50_000,
         trace_entries: int = 0,
     ) -> None:

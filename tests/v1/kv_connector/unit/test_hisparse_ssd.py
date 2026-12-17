@@ -51,9 +51,10 @@ def _config(**overrides):
 def test_config_defaults_and_validation():
     config = _config()
     assert config.read_alignment == 4096 and config.io_threads == 32
-    assert config.io_mode == "aio" and config.trace_entries == 0
+    assert config.io_mode == "threads" and config.trace_entries == 0
     assert config.max_file_gib == 64.0 and config.min_free_gib == 200.0
-    assert _config(io_mode="threads").io_mode == "threads"
+    assert _config(io_mode="aio").io_mode == "aio"
+    assert _config(io_mode="aio_spin").io_mode == "aio_spin"
     with pytest.raises(ValueError, match="io_mode"):
         _config(io_mode="uring")
     with pytest.raises(ValueError, match="max_file_gib"):
@@ -537,7 +538,7 @@ def test_space_guard_caps_the_file_and_keeps_free_space():
     not os.environ.get("VLLM_HISPARSE_SSD_TEST_LIB"),
     reason="needs VLLM_HISPARSE_SSD_TEST_LIB (built csrc/hisparse_ssd_io.cu)",
 )
-@pytest.mark.parametrize("io_mode", ["aio", "threads"])
+@pytest.mark.parametrize("io_mode", ["threads", "aio", "aio_spin"])
 @pytest.mark.parametrize("alignment", [512, 4096])
 def test_engine_serves_planned_reads(alignment, io_mode):
     from vllm.v1.hisparse.ssd_io import SSDIOEngine

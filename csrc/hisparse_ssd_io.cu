@@ -67,6 +67,9 @@ constexpr uint32_t kNumSlots = 512;
 // AIO requests in flight, and per io_submit call.
 constexpr uint32_t kAioDepth = 1024;
 constexpr uint32_t kAioBatch = 64;
+// While AIO reads are in flight and no entry is waiting, io_mode 1 sleeps in
+// io_getevents this long at most (a completion ends the sleep at once).
+constexpr long kAioBlockNs = 20000;
 constexpr uint8_t kOpWrite = 1;
 // Far longer than a healthy drive takes for one request.
 constexpr unsigned long long kStallNs = 5ull * 1000 * 1000 * 1000;
@@ -75,6 +78,10 @@ constexpr auto kPollSleep = std::chrono::microseconds(20);
 enum IoMode : int {
   kIoThreads = 0,
   kIoAio = 1,
+  // AIO that spins instead of sleeping while reads are in flight (for
+  // experiments: in a VM a vCPU that spins while its own reads are in flight
+  // made them several times slower in G1 r2).
+  kIoAioSpin = 2,
 };
 
 // Sticky error codes; mirrored by SSD_IO_ERRORS in vllm/v1/hisparse/ssd_io.py.
@@ -274,7 +281,7 @@ class Engine {
         io_mode_(io_mode),
         poll_spin_(std::chrono::microseconds(poll_spin_us)),
         trace_(static_cast<size_t>(trace_entries > 0 ? trace_entries : 0)) {
-    if (io_mode != kIoThreads && io_mode != kIoAio) {
+    if (io_mode != kIoThreads && io_mode != kIoAio && io_mode != kIoAioSpin) {
       error_text_ = "unknown io_mode " + std::to_string(io_mode);
       return;
     }
@@ -288,7 +295,7 @@ class Engine {
       }
       fds_.push_back(fd);
     }
-    if (io_mode_ == kIoAio && syscall(SYS_io_setup, kAioDepth, &aio_) < 0) {
+    if (io_mode_ != kIoThreads && syscall(SYS_io_setup, kAioDepth, &aio_) < 0) {
       error_text_ = std::string("io_setup failed: ") + std::strerror(errno);
       aio_ = 0;
       return;
@@ -316,7 +323,7 @@ class Engine {
       error_text_ = "cudaHostGetDevicePointer of the SSD ring failed";
       return;
     }
-    if (io_mode_ == kIoAio) {
+    if (io_mode_ != kIoThreads) {
       poller_ = std::thread([this] { aio_loop(); });
     } else {
       poller_ = std::thread([this] { poll_loop(); });
@@ -540,8 +547,10 @@ class Engine {
     return kOk;
   }
 
-  // io_mode 1: one thread takes entries, submits them with io_submit and
-  // reaps completions without blocking, so no thread has to wake up.
+  // io_mode 1 and 2: one thread takes entries, submits them with io_submit and
+  // reaps completions, so no other thread has to wake up. While reads are in
+  // flight and no entry is waiting, io_mode 1 sleeps in io_getevents (a
+  // completion wakes it, like a blocking pread); io_mode 2 spins.
   void aio_loop() {
     enter_poll_thread();
     using Clock = std::chrono::steady_clock;
@@ -636,7 +645,14 @@ class Engine {
       if (in_flight > 0 && reap(0, &no_wait) > 0) progressed = true;
       if (progressed) {
         last_activity = Clock::now();
-      } else if (in_flight == 0 && Clock::now() - last_activity > poll_spin_) {
+      } else if (in_flight > 0) {
+        if (io_mode_ == kIoAioSpin) {
+          cpu_relax();
+        } else {
+          timespec block{0, kAioBlockNs};
+          if (reap(1, &block) > 0) last_activity = Clock::now();
+        }
+      } else if (Clock::now() - last_activity > poll_spin_) {
         std::this_thread::sleep_for(kPollSleep);
       } else {
         cpu_relax();
@@ -673,7 +689,8 @@ class Engine {
 extern "C" {
 
 // Returns an engine handle, or nullptr with the reason in `error` (up to
-// error_len bytes, NUL terminated). io_mode: 0 threads, 1 AIO.
+// error_len bytes, NUL terminated). io_mode: 0 threads, 1 AIO, 2 AIO that
+// spins while reads are in flight.
 void* hsd_create(const char* const* paths, int num_paths, int writable,
                  int num_threads, int cuda_mapped, int io_mode,
                  int64_t poll_spin_us, int64_t trace_entries, char* error,

@@ -88,10 +88,12 @@ class HiSparseSSDConfig:
     tmpfs). The file is created sparse and removed at shutdown."""
     io_library: str
     """Library built from csrc/hisparse_ssd_io.cu."""
-    io_mode: str = "aio"
-    """How the engine serves reads: "aio" (one thread submits and reaps
-    Linux AIO, no thread hand-off) or "threads" (a poller hands each read to
-    one of `io_threads` pread threads)."""
+    io_mode: str = "threads"
+    """How the engine serves reads: "threads" (a poller hands the reads to
+    `io_threads` pread threads), "aio" (one thread submits Linux AIO and
+    sleeps in io_getevents while reads are in flight), or "aio_spin" (aio
+    that spins instead; experiments only). On om1-h200-004 (G1 r2, GPU
+    submit) "threads" was the fastest from 8 to 512 reads per batch."""
     io_threads: int = 32
     """pread threads of io_mode "threads"."""
     poll_spin_us: int = 50_000
@@ -136,8 +138,10 @@ class HiSparseSSDConfig:
             if not raw.get(name):
                 raise ValueError(f"HiSparse SSD tier requires '{name}'")
         config = cls(**raw)
-        if config.io_mode not in ("aio", "threads"):
-            raise ValueError("HiSparse SSD io_mode must be 'aio' or 'threads'")
+        if config.io_mode not in ("threads", "aio", "aio_spin"):
+            raise ValueError(
+                "HiSparse SSD io_mode must be 'threads', 'aio' or 'aio_spin'"
+            )
         if config.io_threads <= 0:
             raise ValueError("HiSparse SSD io_threads must be positive")
         if config.poll_spin_us < 0 or config.trace_entries < 0:
