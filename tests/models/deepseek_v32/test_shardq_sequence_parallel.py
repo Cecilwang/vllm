@@ -342,3 +342,120 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         name_0="Below SP threshold",
         name_1="Above SP threshold",
     )
+
+
+def _count_staged_prefills(worker):
+    """Count the layer-0 host-staged prefill gathers (AIA-4786)."""
+    index_group = worker.model_runner.model.model.layers[0].self_attn.impl.index_group
+    worker.hisparse_staged_prefills = 0
+    for name in ("stage_prefill_rows", "gather_fp8_prefill"):
+        original = getattr(index_group, name)
+
+        def counted(layer_index, *args, _original=original, **kwargs):
+            if layer_index == 0:
+                worker.hisparse_staged_prefills += 1
+            return _original(layer_index, *args, **kwargs)
+
+        setattr(index_group, name, counted)
+
+
+def _staged_prefills(worker):
+    return worker.hisparse_staged_prefills
+
+
+@pytest.mark.parametrize("spec_method", [None, "mtp"], ids=["no-spec", "mtp"])
+@pytest.mark.parametrize(
+    ("backend", "kv_cache_dtype"),
+    [("FLASHMLA_SPARSE", "fp8_ds_mla"), ("FLASH_ATTN_MLA_SPARSE", "bfloat16")],
+    ids=["flashmla-fp8", "fa-bf16"],
+)
+def test_hisparse_residual_sp_keeps_outputs(
+    vllm_runner,
+    shardq_checkpoint,
+    shardq_mtp_checkpoint,
+    monkeypatch,
+    spec_method,
+    backend,
+    kv_cache_dtype,
+):
+    """Residual SP under HiSparse (VLLM_HISPARSE_RESIDUAL_SP=1, AIA-4786) keeps
+    TP generation across the SP threshold, with host-staged prefills."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_HISPARSE_RESIDUAL_SP", "1")
+    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024")
+    speculative_config = None
+    if spec_method:
+        speculative_config = {
+            "method": spec_method,
+            "num_speculative_tokens": 3,
+            "index_share_for_mtp_iteration": True,
+        }
+    max_tokens = 16 if spec_method else 4
+    # HiSparse's default device buffer (one 512-row top-k per decode query,
+    # plus one). The long prompt is longer, so its later chunks stage from host.
+    device_buffer_size = 512 * (5 if spec_method else 2)
+    prompts = [
+        {"prompt_token_ids": [2 + i % 997 for i in range(n)]}
+        for n in (device_buffer_size + 513, 17, 3)
+    ]
+    sampling = SamplingParams(
+        temperature=0, max_tokens=max_tokens, ignore_eos=True, logprobs=16
+    )
+    outputs: list[list[CompletionOutput]] = []
+    threshold = 1024
+    for max_num_batched_tokens in (threshold - 1, threshold + 1):
+        with vllm_runner(
+            shardq_mtp_checkpoint if spec_method else shardq_checkpoint,
+            tensor_parallel_size=2,
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            enforce_eager=True,
+            speculative_config=speculative_config,
+            max_model_len=4096,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=4,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            block_size=64,
+            kv_cache_dtype=kv_cache_dtype,
+            attention_config={
+                "backend": backend,
+                "sparse_mla_shard_q": True,
+                "sparse_mla_shard_q_min_tokens": 4 if spec_method else 64,
+                "hisparse_config": {"device_buffer_size": device_buffer_size},
+            },
+            kv_transfer_config={
+                "kv_connector": "HiSparseConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {"host_pool_gib": 1},
+            },
+            gpu_memory_utilization=0.1,
+        ) as runner:
+            enabled = runner.llm.collective_rpc(
+                lambda worker: (
+                    worker.model_runner.model.model.use_residual_sequence_parallel
+                )
+            )
+            assert enabled == [True] * 2
+            runner.llm.collective_rpc(
+                partial(_check_local_execution, sequence_parallel=True)
+            )
+            runner.llm.collective_rpc(_count_staged_prefills)
+            runs: list[CompletionOutput] = []
+            for batch in (prompts, prompts[:1]):
+                result = runner.llm.generate(batch, sampling, use_tqdm=False)
+                runs.extend(r.outputs[0] for r in result)
+            for rows in runner.llm.collective_rpc(_observed_rows):
+                if max_num_batched_tokens >= threshold:
+                    assert any(p == "A" and full > local > 1 for p, full, local in rows)
+                else:
+                    assert all(full == local for _, full, local in rows)
+            assert all(n > 0 for n in runner.llm.collective_rpc(_staged_prefills))
+            outputs.append(runs)
+    assert all(len(run.token_ids) == max_tokens for runs in outputs for run in runs)
+    check_logprobs_close(
+        outputs_0_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[0]],
+        outputs_1_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[1]],
+        name_0="HiSparse below SP threshold",
+        name_1="HiSparse above SP threshold",
+    )
