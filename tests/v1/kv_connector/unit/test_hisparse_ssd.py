@@ -660,10 +660,11 @@ def test_space_takes_new_extents_only_with_free_disk_space():
 
 def test_startup_scan_removes_only_files_without_a_live_writer():
     with tempfile.TemporaryDirectory(dir=_test_dir()) as directory:
-        live, dead, old = (
-            os.path.join(directory, hisparse_ssd_file_name(name, 0, 0))
-            for name in ("live", "dead", "old")
+        live, dead = (
+            os.path.join(directory, hisparse_ssd_file_name(name, 0, 0, 0, 0))
+            for name in ("live", "dead")
         )
+        old = os.path.join(directory, "hisparse-ssd-old-dp0-tp0.bin")
         other = os.path.join(directory, "other.bin")
         live_fd = create_hisparse_ssd_file(live, 2**30)
         # A writer that died: its lock went with its descriptors.
@@ -678,6 +679,23 @@ def test_startup_scan_removes_only_files_without_a_live_writer():
         os.close(live_fd)
         remove_stale_hisparse_ssd_files(directory)
         assert os.listdir(directory) == ["other.bin"]
+
+
+def test_writers_of_other_pp_or_pcp_ranks_get_their_own_file():
+    # With TP=1 every PP and PCP rank of a DP rank is a writer.
+    names = [
+        hisparse_ssd_file_name("id", 0, pp, pcp, 0)
+        for pp, pcp in ((0, 0), (1, 0), (0, 1))
+    ]
+    assert len(set(names)) == 3
+    with tempfile.TemporaryDirectory(dir=_test_dir()) as directory:
+        paths = [os.path.join(directory, name) for name in names]
+        fds = [create_hisparse_ssd_file(path, 2**30) for path in paths]
+        # A second live writer with the same name fails; it never shares a file.
+        with pytest.raises(FileExistsError, match=names[0]):
+            create_hisparse_ssd_file(paths[0], 2**30)
+        for fd in fds:
+            os.close(fd)
 
 
 def _capture_config(mode, enforce_eager=False):

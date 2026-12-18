@@ -1072,7 +1072,12 @@ def attach_hisparse_ssd_tier(
     raw = hisparse_ssd_config(getattr(vllm_config, "kv_transfer_config", None))
     if raw is None:
         return None
-    from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
+    from vllm.distributed import (
+        get_pcp_group,
+        get_pp_group,
+        get_tensor_model_parallel_rank,
+        get_tp_group,
+    )
     from vllm.v1.hisparse.binding import get_kv_sharing_readers
     from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 
@@ -1108,7 +1113,11 @@ def attach_hisparse_ssd_tier(
             num_host_blocks=kv_cache_config.hisparse_host_num_blocks,
             device=view.cache.device,
             file_name=hisparse_ssd_file_name(
-                vllm_config.instance_id, parallel.data_parallel_index, leader
+                vllm_config.instance_id,
+                parallel.data_parallel_index,
+                get_pp_group().rank_in_group,
+                get_pcp_group().rank_in_group,
+                leader,
             ),
             is_writer=not shared or rank == leader,
             barrier=tp_group.barrier if tp_group.world_size > 1 else None,
@@ -1236,8 +1245,14 @@ class HiSparseSSDPlacement:
         self._cursors.pop(request_id, None)
 
 
-def hisparse_ssd_file_name(instance_id: str, dp_index: int, leader_rank: int) -> str:
-    return f"hisparse-ssd-{instance_id}-dp{dp_index}-tp{leader_rank}.bin"
+def hisparse_ssd_file_name(
+    instance_id: str, dp_index: int, pp_rank: int, pcp_rank: int, leader_rank: int
+) -> str:
+    """One name per writer: with TP=1 every PP and PCP rank writes a file."""
+    return (
+        f"hisparse-ssd-{instance_id}-dp{dp_index}-pp{pp_rank}-pcp{pcp_rank}"
+        f"-tp{leader_rank}.bin"
+    )
 
 
 def create_hisparse_ssd_file(path: str, size: int) -> int:
