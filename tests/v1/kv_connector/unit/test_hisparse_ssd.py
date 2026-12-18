@@ -5,8 +5,9 @@
 The read plan is plain torch, so it runs here on the CPU; its reads are served
 by `execute_requests` from a real file, and the hot buffer is filled the way
 `hisparse_gather_compact` fills it. The C++ engine test needs the library built
-from csrc/hisparse_ssd_io.cu (VLLM_HISPARSE_SSD_TEST_LIB) and a directory with
-O_DIRECT (VLLM_HISPARSE_SSD_TEST_DIR, default: the temp directory).
+from csrc/hisparse_ssd_io.cu (VLLM_HISPARSE_SSD_TEST_LIB). It and the tier file
+tests need a directory with O_DIRECT (VLLM_HISPARSE_SSD_TEST_DIR, default: the
+temp directory).
 """
 
 import mmap
@@ -36,7 +37,10 @@ from vllm.v1.hisparse.ssd import (
     HiSparseSSDSpace,
     HiSparseSSDTier,
     SSDReadGeometry,
+    create_hisparse_ssd_file,
     execute_requests,
+    hisparse_ssd_file_name,
+    remove_stale_hisparse_ssd_files,
 )
 from vllm.v1.hisparse.ssd_io import TRACE_COLUMNS
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
@@ -654,6 +658,28 @@ def test_space_takes_new_extents_only_with_free_disk_space():
     assert space.allocate(3) == 1
 
 
+def test_startup_scan_removes_only_files_without_a_live_writer():
+    with tempfile.TemporaryDirectory(dir=_test_dir()) as directory:
+        live, dead, old = (
+            os.path.join(directory, hisparse_ssd_file_name(name, 0, 0))
+            for name in ("live", "dead", "old")
+        )
+        other = os.path.join(directory, "other.bin")
+        live_fd = create_hisparse_ssd_file(live, 2**30)
+        # A writer that died: its lock went with its descriptors.
+        os.close(create_hisparse_ssd_file(dead, 2**30))
+        # A file of a version without the lock, and a file that is not the tier's.
+        for path in (old, other):
+            with open(path, "wb") as f:
+                f.write(b"x" * 4096)
+        remove_stale_hisparse_ssd_files(directory)
+        exists = [os.path.exists(p) for p in (live, dead, old, other)]
+        assert exists == [True, False, False, True]
+        os.close(live_fd)
+        remove_stale_hisparse_ssd_files(directory)
+        assert os.listdir(directory) == ["other.bin"]
+
+
 def _capture_config(mode, enforce_eager=False):
     return SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
@@ -721,6 +747,8 @@ def test_engine_serves_planned_reads(alignment, io_mode):
             io_mode=io_mode,
             trace_entries=4096,
         )
+        # The tier removes the file's name once every rank has it open.
+        os.unlink(pool.path)
         try:
             engine.add_region(staging)
             for layer in range(pool.num_layers):

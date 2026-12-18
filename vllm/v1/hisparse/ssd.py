@@ -28,6 +28,8 @@ capture (`attach_hisparse_ssd_tier`), so full decode graphs read SSD.
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import glob
 import heapq
 import math
 import os
@@ -95,7 +97,9 @@ class HiSparseSSDConfig:
 
     path: str
     """Directory for the tier's file, on a filesystem with O_DIRECT (not
-    tmpfs). The file is created sparse and removed at shutdown."""
+    tmpfs). The file is created sparse, and its name is removed once every
+    rank has it open, so its space comes back however the processes end. At
+    start the writer removes tier files here that no live writer holds."""
     io_library: str
     """Library built from csrc/hisparse_ssd_io.cu."""
     io_mode: str = "threads"
@@ -707,6 +711,7 @@ class HiSparseSSDTier:
         self.path = os.path.join(config.path, file_name)
         self.space: HiSparseSSDSpace | None = None
         if is_writer:
+            remove_stale_hisparse_ssd_files(config.path)
             self.space = HiSparseSSDSpace(
                 config.path,
                 extent_bytes=geometry.extent_bytes,
@@ -714,11 +719,9 @@ class HiSparseSSDTier:
                 min_free_bytes=int(config.min_free_gib * 2**30),
             )
             # The file grows as extents are written; it starts empty.
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.ftruncate(fd, self.space.num_extents * geometry.extent_bytes)
-            finally:
-                os.close(fd)
+            self._write_fd = create_hisparse_ssd_file(
+                self.path, self.space.num_extents * geometry.extent_bytes
+            )
         if barrier is not None:
             barrier()
 
@@ -734,6 +737,12 @@ class HiSparseSSDTier:
             poll_spin_us=config.poll_spin_us,
             trace_entries=config.trace_entries,
         )
+        # Every rank has the file open: without its name, the kernel frees its
+        # space when the last rank exits, also on SIGKILL or a crash.
+        if barrier is not None:
+            barrier()
+        if is_writer:
+            os.unlink(self.path)
         self.engine.add_region(self._staging_registered)
         num_slots = self.engine.num_slots
         if len(host_caches) > num_slots:
@@ -762,7 +771,6 @@ class HiSparseSSDTier:
         self._writes: queue.Queue[tuple[int, int] | None] | None = None
         self._writer: threading.Thread | None = None
         if is_writer:
-            self._write_fd = os.open(self.path, os.O_WRONLY | os.O_DIRECT)
             self._host_bytes = [
                 cache.view(torch.uint8).view(-1).numpy() for cache in host_caches
             ]
@@ -1230,3 +1238,42 @@ class HiSparseSSDPlacement:
 
 def hisparse_ssd_file_name(instance_id: str, dp_index: int, leader_rank: int) -> str:
     return f"hisparse-ssd-{instance_id}-dp{dp_index}-tp{leader_rank}.bin"
+
+
+def create_hisparse_ssd_file(path: str, size: int) -> int:
+    """Create the tier file (sparse) and open it for O_DIRECT writes.
+
+    The descriptor holds LOCK_EX until it is closed or the process ends, so
+    `remove_stale_hisparse_ssd_files` leaves the file alone until then.
+    """
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_DIRECT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(os.fstat(fd), os.stat(path)):
+                os.ftruncate(fd, size)
+                return fd
+        # Another writer's scan removed the file before it was locked.
+        os.close(fd)
+
+
+def remove_stale_hisparse_ssd_files(directory: str) -> None:
+    """Remove the tier files in `directory` that no live writer holds."""
+    pattern = os.path.join(glob.escape(directory), "hisparse-ssd-*.bin")
+    for path in glob.glob(pattern):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except (FileNotFoundError, PermissionError):
+            continue
+        try:
+            with contextlib.suppress(BlockingIOError, FileNotFoundError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                disk_bytes = os.fstat(fd).st_blocks * 512
+                os.unlink(path)
+                logger.info(
+                    "HiSparse SSD tier: removed stale %s (%.2f GiB on disk).",
+                    path,
+                    disk_bytes / 2**30,
+                )
+        finally:
+            os.close(fd)
