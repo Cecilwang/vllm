@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_EXPERT_COUNTS: str = ""
     VLLM_HISPARSE_GATHER_LIB: str | None = None
     VLLM_HISPARSE_GATHER_NS: str | None = None
+    VLLM_HISPARSE_RESIDUAL_SP: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1823,6 +1824,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and its torch.ops namespace. Unset uses torch.ops._C_cache_ops.
     "VLLM_HISPARSE_GATHER_LIB": lambda: os.getenv("VLLM_HISPARSE_GATHER_LIB") or None,
     "VLLM_HISPARSE_GATHER_NS": lambda: os.getenv("VLLM_HISPARSE_GATHER_NS") or None,
+    # Experiment only (AIA-4786, not for upstream): allow residual sequence
+    # parallelism (VLLM_RESIDUAL_SP_MIN_TOKENS) in DeepSeek-V3.2 models with
+    # HiSparse. Default 0 keeps it off with HiSparse.
+    "VLLM_HISPARSE_RESIDUAL_SP": lambda: bool(
+        int(os.getenv("VLLM_HISPARSE_RESIDUAL_SP", "0"))
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(

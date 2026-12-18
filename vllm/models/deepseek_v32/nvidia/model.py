@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_embed_norm import (
     fused_embed_norm,
     has_full_vocab_on_rank,
@@ -54,6 +55,8 @@ from vllm.v1.attention.backends.mla.index_group import (
 )
 
 from .glm52_low_latency_gemm import enable_glm52_low_latency_gemm
+
+logger = init_logger(__name__)
 
 
 class DeepseekV32DecoderLayer(torch.nn.Module):
@@ -234,13 +237,28 @@ class DeepseekV32Model(torch.nn.Module):
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
             and vllm_config.lora_config is None
-            and attention_config.hisparse_config is None
+            and (
+                attention_config.hisparse_config is None
+                or envs.VLLM_HISPARSE_RESIDUAL_SP
+            )
             and (
                 speculative_config is None
                 or not speculative_config.uses_aux_hidden_states
             )
             and not envs.VLLM_BATCH_INVARIANT
         )
+        self.hisparse_residual_sp = (
+            attention_config.hisparse_config is not None
+            and self.use_residual_sequence_parallel
+        )
+        if attention_config.hisparse_config is not None:
+            logger.info_once(
+                "HiSparse residual sequence parallelism: %s "
+                "(VLLM_HISPARSE_RESIDUAL_SP=%d, VLLM_RESIDUAL_SP_MIN_TOKENS=%d).",
+                self.use_residual_sequence_parallel,
+                envs.VLLM_HISPARSE_RESIDUAL_SP,
+                self.residual_sp_min_tokens,
+            )
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -276,6 +294,11 @@ class DeepseekV32Model(torch.nn.Module):
                 True, full_num_tokens, self.residual_sp_min_tokens
             )
         )
+        if use_sequence_parallel and self.hisparse_residual_sp:
+            logger.info_once(
+                "HiSparse residual sequence parallelism in a %d-token step.",
+                full_num_tokens,
+            )
         attn_in = None
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
