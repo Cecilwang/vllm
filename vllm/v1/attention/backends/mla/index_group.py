@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 
@@ -22,6 +22,8 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -170,8 +172,8 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
     hisparse_group: Any | None = None
     prefill_stream: torch.Stream | None = None
     prefill_ready_events: list[torch.Event] = field(default_factory=list)
-    # A staged prefill's block table and its top-k converted against it.
-    prefill_topk: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None = None
+    # A staged prefill's block table, the converter's code and its result.
+    prefill_topk: tuple[torch.Tensor, Any, Any] | None = None
 
     def _current_stream(self) -> Any:
         return torch.accelerator.current_stream()
@@ -278,22 +280,27 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         return staged_cache, staging_plan.block_table, req_ids
 
     def convert_prefill_topk(
-        self,
-        layer_index: int,
-        block_table: torch.Tensor,
-        convert: Callable[[], tuple[torch.Tensor, torch.Tensor]],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self, layer_index: int, block_table: torch.Tensor, convert: Callable[[], _T]
+    ) -> _T:
         """Convert a staged prefill's top-k once for all layers in this group.
 
         The layers read one indexer result and stage by one plan;
         `block_table` is that plan's, as `stage_prefill_rows` returns it.
+        A result is reused only for the same plan and the same code of
+        `convert`, which names the call site and so the output format.
         """
         cached = self.prefill_topk
-        if layer_index == 0 or cached is None or cached[0] is not block_table:
-            cached = self.prefill_topk = (block_table, convert())
+        code = getattr(convert, "__code__", convert)
+        if (
+            layer_index == 0
+            or cached is None
+            or cached[0] is not block_table
+            or cached[1] is not code
+        ):
+            cached = self.prefill_topk = (block_table, code, convert())
         if layer_index == self.num_layers - 1:
             self.prefill_topk = None
-        return cached[1]
+        return cached[2]
 
     def _prefill_gather_plan(
         self, layer_index: int, attn_metadata: Any

@@ -1104,14 +1104,24 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 return_valid_counts=True,
             )
         else:
-            topk_indices, topk_length = triton_convert_req_index_to_global_index(
-                req_id_per_token,
-                block_table,
-                topk_indices,
-                BLOCK_SIZE=attn_metadata.block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=topk_indices.shape[1],
-                return_valid_counts=True,
+
+            def convert():
+                return triton_convert_req_index_to_global_index(
+                    req_id_per_token,
+                    block_table,
+                    topk_indices,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk_indices.shape[1],
+                    return_valid_counts=True,
+                )
+
+            topk_indices, topk_length = (
+                index_group.convert_prefill_topk(
+                    self.index_group_index, block_table, convert
+                )
+                if isinstance(index_group, HiSparseMLAIndexGroup)
+                else convert()
             )
 
         attn_out, lse = self._bf16_flash_mla_kernel(
