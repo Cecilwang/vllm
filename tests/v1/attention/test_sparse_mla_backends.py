@@ -252,6 +252,7 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_multi_step_writes_request_major_output",
     "test_hisparse_newest_write_and_recycled_slot_invalidation",
     "test_hisparse_prefill_device_sources_follow_each_device_group",
+    "test_hisparse_prefill_device_sources_of_all_groups_match_per_group",
     "test_hisparse_prefill_reuses_builder_staging_plan",
     "test_hisparse_prefill_staging_plan_masks_unused_blocks",
     "test_hisparse_prefill_staging_plan_resolves_device_sources",
@@ -4564,7 +4565,7 @@ def test_hisparse_prefill_staging_plan_resolves_device_sources():
     )
 
     state_indices = torch.arange(2, dtype=torch.int32)
-    plan.ensure_gpu_sources(device_table, state_indices, device_block_size)
+    plan.ensure_gpu_sources(device_table[None], 0, state_indices, device_block_size)
 
     assert plan.gpu_row_ids is not None
     unique_hosts = (plan.row_ids[0].view(-1, block_size)[:, 0] // block_size).tolist()
@@ -4595,7 +4596,7 @@ def test_hisparse_prefill_staging_plan_resolves_device_sources():
     )
 
     plan.ensure_gpu_sources(
-        torch.zeros_like(device_table), state_indices, device_block_size
+        torch.zeros_like(device_table)[None], 0, state_indices, device_block_size
     )
 
     assert plan.gpu_row_ids is not None
@@ -4621,14 +4622,14 @@ def test_hisparse_prefill_device_sources_follow_each_device_group():
     # The prefill runs in request state row 1; one table holds both groups.
     # Rows are wide so that a cache keyed on a freed per-call gather of a row
     # would see the next gather reuse its address.
-    state_rows = torch.zeros((4, 2, 1024), dtype=torch.int32)
-    state_rows[1, 0, :2] = torch.tensor([11, 12])
-    state_rows[1, 1, :2] = torch.tensor([21, 22])
+    residency = torch.zeros((2, 4, 1024), dtype=torch.int32)
+    residency[0, 1, :2] = torch.tensor([11, 12])
+    residency[1, 1, :2] = torch.tensor([21, 22])
     state_indices = torch.tensor([1], dtype=torch.int32)
     host_ids = (plan.row_ids[0].view(-1, block_size)[:, 0] // block_size).tolist()
 
     for group in (0, 1, 0, 1):
-        plan.ensure_gpu_sources(state_rows[:, group], state_indices, block_size)
+        plan.ensure_gpu_sources(residency, group, state_indices, block_size)
         assert plan.gpu_row_ids is not None
         gpu_blocks = plan.gpu_row_ids[0].view(-1, block_size)[:, 0] // block_size
         staged = {
@@ -4636,8 +4637,92 @@ def test_hisparse_prefill_device_sources_follow_each_device_group():
             for host_id, gpu_block in zip(host_ids, gpu_blocks.tolist())
             if host_id > 0
         }
-        first_page, second_page = state_rows[1, group, :2].tolist()
+        first_page, second_page = residency[group, 1, :2].tolist()
         assert staged == {5: first_page, 2: second_page}
+
+
+def _reference_prefill_gpu_sources(plan, device_state_rows, state_indices, dbs):
+    """One device group's sources, as `ensure_gpu_sources` resolved them per
+    group and layer."""
+    block_size = plan.block_size
+    num_unique = plan.row_ids.shape[1] // block_size
+    host_ids = plan.row_ids[0].view(num_unique, block_size)[:, 0] // block_size
+    new_bt = plan.block_table.to(torch.int64)
+    num_rows, num_cols = new_bt.shape
+    device_block_table = device_state_rows.index_select(
+        0, state_indices[:num_rows].clamp(min=0)
+    )
+    flat_pos = torch.arange(num_rows * num_cols)
+    rep = torch.full((num_unique,), num_rows * num_cols, dtype=torch.int64)
+    rep.scatter_reduce_(0, new_bt.reshape(-1), flat_pos, reduce="amin")
+    rep_row = (rep // num_cols).clamp(max=device_block_table.shape[0] - 1)
+    rep_col = rep % num_cols
+    pages_per_block = block_size // dbs
+    res_pos = rep_col[:, None] * pages_per_block + torch.arange(pages_per_block)
+    res_cols = device_block_table.shape[1]
+    res_blocks = torch.where(
+        res_pos < res_cols,
+        torch.gather(
+            device_block_table.to(torch.int64)[rep_row],
+            1,
+            res_pos.clamp(max=max(res_cols - 1, 0)),
+        ),
+        torch.zeros_like(res_pos),
+    )
+    offsets = torch.arange(block_size)
+    per_off_block = res_blocks[:, offsets // dbs]
+    gpu_rows = per_off_block * dbs + (offsets % dbs)[None, :]
+    valid_rows = plan.row_ids.view(num_unique, block_size) >= 0
+    hit = (per_off_block > 0) & (host_ids[:, None] > 0) & valid_rows
+    gpu_row_ids = torch.where(hit, gpu_rows, -1).reshape(1, -1).to(torch.int32)
+    return gpu_row_ids, ((gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
+
+
+def _random_prefill_staging_case(seed: int, block_size: int, num_groups: int):
+    """A staging plan over requests that share host blocks, the state rows
+    the requests run in, and a residency table with null (host-only) pages."""
+    gen = torch.Generator().manual_seed(seed)
+    num_reqs = int(torch.randint(1, 4, (1,), generator=gen))
+    num_cols = int(torch.randint(1, 6, (1,), generator=gen))
+    block_table = torch.randint(0, 10, (num_reqs, num_cols), generator=gen)
+    seq_lens = torch.randint(1, num_cols * block_size + 1, (num_reqs,), generator=gen)
+    plan = build_hisparse_prefill_staging_plan(
+        block_table.to(torch.int32),
+        seq_lens.to(torch.int32),
+        block_size,
+        int(((seq_lens + block_size - 1) // block_size).sum()),
+        first_request=0,
+    )
+    num_state_rows = 6
+    state_indices = torch.randperm(num_state_rows, generator=gen)[:num_reqs]
+    dbs = (1, 2, 4)[seed % 3]
+    pages = num_cols * block_size // dbs + 1
+    residency = torch.randint(1, 40, (num_groups, num_state_rows, pages), generator=gen)
+    residency *= torch.rand(residency.shape, generator=gen) < 0.6
+    return plan, residency.to(torch.int32), state_indices.to(torch.int32), dbs, gen
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_hisparse_prefill_device_sources_of_all_groups_match_per_group(seed):
+    """A plan resolves every device group's sources once, to the rows that
+    resolving each group's table alone gives."""
+    num_groups = 2 + seed % 4
+    plan, residency, state_indices, dbs, gen = _random_prefill_staging_case(
+        seed, 4, num_groups
+    )
+    groups = torch.randint(0, num_groups, (2 * num_groups,), generator=gen).tolist()
+    sources = None
+    for group in groups:
+        plan.ensure_gpu_sources(residency, group, state_indices, dbs)
+        gpu_row_ids, miss_mask = _reference_prefill_gpu_sources(
+            plan, residency[group], state_indices, dbs
+        )
+        assert plan.gpu_row_ids is not None
+        assert torch.equal(plan.gpu_row_ids, gpu_row_ids)
+        assert torch.equal(plan.miss_mask, miss_mask)
+        if sources is None:
+            sources = plan.gpu_sources
+        assert plan.gpu_sources is sources
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -4662,7 +4747,8 @@ def test_hisparse_gather_prefill_cache_prefers_device_rows(row_width, kv_dtype):
         device=device,
     )
     plan.ensure_gpu_sources(
-        device_table,
+        device_table[None],
+        0,
         torch.arange(2, dtype=torch.int32, device=device),
         device_block_size,
     )
@@ -6202,14 +6288,16 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
         return staged
 
     device_cache = torch.empty((1, 1, 8))
-    device_block_table = torch.tensor([[1]], dtype=torch.int32)
+    residency = torch.tensor([[[1]]], dtype=torch.int32)
     cache = _StubHiSparseCacheHandle(
         runtime=SimpleNamespace(
             gather_prefill_cache=gather,
             request_state_indices=torch.tensor([0], dtype=torch.int32),
+            device_group_index=0,
         ),
         view=SimpleNamespace(cache=device_cache, block_size=1),
-        block_table=device_block_table,
+        block_table=residency[0],
+        residency=residency,
     )
     ensure_offsets = []
     original_ensure = cache.ensure_prefill_gpu_sources
@@ -6368,9 +6456,10 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
     ready = MagicMock()
     cache = _StubHiSparseCacheHandle(
         view=SimpleNamespace(cache=device_cache, block_size=4),
-        block_table=torch.tensor([[2, 3]], dtype=torch.int32),
+        residency=torch.tensor([[[2, 3]]], dtype=torch.int32),
         runtime=SimpleNamespace(
             request_state_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
+            device_group_index=0,
         ),
     )
     ensure_offsets = []
