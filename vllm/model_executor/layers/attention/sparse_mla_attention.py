@@ -59,6 +59,7 @@ from vllm.v1.attention.ops.shardq import (
     ShardQSplit,
     build_shardq_split,
 )
+from vllm.v1.hisparse.prefill_stats import get_prefill_stats
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     get_hisparse_prefill_staging_plan,
@@ -1143,10 +1144,13 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         hot_cache = index_group.physical_kv_cache(layer_index).view(
             kv_c_and_k_pe_cache.dtype
         )
+        stats = get_prefill_stats() if layer_index == 0 else None
         if (
             num_decode_tokens >= num_tokens
             or index_group.cache(layer_index).all_context_pages_on_device
         ):
+            if stats is not None and num_decode_tokens < num_tokens:
+                stats.record_device(layer, index_group, attn_metadata)
             physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
                 layer_index,
                 topk,
@@ -1203,6 +1207,10 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 return_valid_counts=True,
             ),
         )
+        if stats is not None:
+            stats.record_stage(
+                layer, index_group, attn_metadata, req_ids, topk[num_decode_tokens:]
+            )
         q_prefill = (
             (q[0][num_decode_tokens:], q[1][num_decode_tokens:])
             if isinstance(q, tuple)

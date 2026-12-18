@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_EXPERT_COUNTS: str = ""
     VLLM_HISPARSE_GATHER_LIB: str | None = None
     VLLM_HISPARSE_GATHER_NS: str | None = None
+    VLLM_HISPARSE_PREFILL_STATS: str | None = None
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1823,6 +1824,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and its torch.ops namespace. Unset uses torch.ops._C_cache_ops.
     "VLLM_HISPARSE_GATHER_LIB": lambda: os.getenv("VLLM_HISPARSE_GATHER_LIB") or None,
     "VLLM_HISPARSE_GATHER_NS": lambda: os.getenv("VLLM_HISPARSE_GATHER_NS") or None,
+    # Experiment only (AIA-4785, not for upstream): a JSONL file for HiSparse
+    # prefill staging and top-k union statistics. Unset writes nothing.
+    "VLLM_HISPARSE_PREFILL_STATS": lambda: (
+        os.getenv("VLLM_HISPARSE_PREFILL_STATS") or None
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
@@ -2627,6 +2633,8 @@ def compile_factors() -> dict[str, object]:
         # HiSparse gather ops library: custom ops called at run time.
         "VLLM_HISPARSE_GATHER_LIB",
         "VLLM_HISPARSE_GATHER_NS",
+        # HiSparse prefill statistics: written from eager attention code.
+        "VLLM_HISPARSE_PREFILL_STATS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
