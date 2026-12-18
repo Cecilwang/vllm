@@ -1191,13 +1191,17 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
             layer_index, kv_c_and_k_pe_cache, attn_metadata
         )
-        physical_topk, valid_counts = triton_convert_req_index_to_global_index(
-            req_ids,
+        physical_topk, valid_counts = index_group.convert_prefill_topk(
+            layer_index,
             block_table,
-            topk[num_decode_tokens:],
-            BLOCK_SIZE=block_size,
-            NUM_TOPK_TOKENS=topk.shape[1],
-            return_valid_counts=True,
+            lambda: triton_convert_req_index_to_global_index(
+                req_ids,
+                block_table,
+                topk[num_decode_tokens:],
+                BLOCK_SIZE=block_size,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                return_valid_counts=True,
+            ),
         )
         q_prefill = (
             (q[0][num_decode_tokens:], q[1][num_decode_tokens:])

@@ -832,13 +832,17 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
                 prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
                     self.index_group_index, kv_c_and_k_pe_cache, attn_metadata
                 )
-                prefill_slots, _ = triton_convert_req_index_to_global_index(
-                    req_ids,
+                prefill_slots, _ = index_group.convert_prefill_topk(
+                    self.index_group_index,
                     block_table,
-                    topk_indices[num_decode_tokens:],
-                    BLOCK_SIZE=attn_metadata.block_size,
-                    NUM_TOPK_TOKENS=topk_indices.shape[1],
-                    return_valid_counts=True,
+                    lambda: triton_convert_req_index_to_global_index(
+                        req_ids,
+                        block_table,
+                        topk_indices[num_decode_tokens:],
+                        BLOCK_SIZE=attn_metadata.block_size,
+                        NUM_TOPK_TOKENS=topk_indices.shape[1],
+                        return_valid_counts=True,
+                    ),
                 )
             outputs = []
             if num_decode_tokens:

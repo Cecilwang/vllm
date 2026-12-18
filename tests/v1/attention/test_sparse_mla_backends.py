@@ -257,6 +257,8 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_prefill_device_sources_of_all_groups_match_per_group",
     "test_hisparse_prefill_device_rows_stage_rows_gpu_row_ids_address",
     "test_hisparse_prefill_reuses_builder_staging_plan",
+    "test_hisparse_prefill_topk_converts_once_per_index_group_forward",
+    "test_hisparse_prefill_topk_conversion_matches_each_layer_conversion",
     "test_hisparse_prefill_staging_plan_masks_unused_blocks",
     "test_hisparse_prefill_staging_plan_is_built_once_per_batch",
     "test_hisparse_prefill_staging_plan_resolves_device_sources",
@@ -6420,6 +6422,114 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     torch.testing.assert_close(request_ids, torch.tensor([0, 1], dtype=torch.int32))
     assert ensure_offsets == [0, 1]
     assert calls[-1] == (source, plan, device_cache)
+
+
+def _hisparse_index_group(num_layers: int) -> HiSparseMLAIndexGroup:
+    empty = torch.empty(0, dtype=torch.int32)
+    return HiSparseMLAIndexGroup(
+        logical_topk_indices=empty,
+        physical_topk_indices=empty,
+        valid_topk_counts=empty,
+        side_stream=None,
+        logical_topk_ready=None,
+        physical_topk_ready=None,
+        has_indexer=True,
+        num_layers=num_layers,
+    )
+
+
+def test_hisparse_prefill_topk_converts_once_per_index_group_forward():
+    """The layers of an index group share one staged top-k conversion per
+    forward: the leader converts, and the next forward converts again."""
+    index_group = _hisparse_index_group(num_layers=3)
+    converted: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def convert():
+        converted.append((torch.full((2, 4), len(converted)), torch.ones(2)))
+        return converted[-1]
+
+    for _ in range(2):
+        # Each forward stages by its own plan.
+        block_table = torch.zeros((1, 1), dtype=torch.int32)
+        results = [
+            index_group.convert_prefill_topk(layer, block_table, convert)
+            for layer in range(3)
+        ]
+        assert all(result is converted[-1] for result in results)
+    assert len(converted) == 2
+
+    # A follower whose plan differs from the leader's converts its own.
+    index_group.convert_prefill_topk(0, torch.zeros(1), convert)
+    assert index_group.convert_prefill_topk(1, block_table, convert) is converted[-1]
+    assert len(converted) == 4
+
+
+def _staged_prefill_topk_converters(req_ids, block_table, topk, block_size):
+    """The staged prefill conversion of each backend, one call site each:
+    the common path and FlashInfer SM90, FlashInfer SM120, and FlashMLA (with
+    a block stride that makes its indices differ from the common path's)."""
+    num_topk = topk.shape[1]
+    return [
+        lambda: triton_convert_req_index_to_global_index(
+            req_ids,
+            block_table,
+            topk,
+            BLOCK_SIZE=block_size,
+            NUM_TOPK_TOKENS=num_topk,
+            return_valid_counts=True,
+        ),
+        lambda: triton_convert_req_index_to_global_index(
+            req_ids, block_table, topk, BLOCK_SIZE=block_size, NUM_TOPK_TOKENS=num_topk
+        ),
+        lambda: triton_convert_req_index_to_global_index(
+            req_ids,
+            block_table,
+            topk,
+            BLOCK_SIZE=block_size,
+            BLOCK_STRIDE_ROWS=block_size + 3,
+            NUM_TOPK_TOKENS=num_topk,
+            return_valid_counts=True,
+        ),
+    ]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_hisparse_prefill_topk_conversion_matches_each_layer_conversion(seed):
+    """Every backend's staged top-k, converted once per index group, equals its
+    conversion at each layer, also when layers mix backends' formats."""
+    gen = torch.Generator().manual_seed(seed)
+    block_size, num_topk, num_layers, num_cols = 4, 128, 4, 6
+    index_group = _hisparse_index_group(num_layers)
+    previous = None
+    for _ in range(3):
+        num_reqs = int(torch.randint(1, 4, (1,), generator=gen))
+        req_ids = torch.randint(0, num_reqs, (7,), generator=gen).sort().values
+        block_table = torch.randint(0, 40, (num_reqs, num_cols), generator=gen)
+        topk = torch.randint(-1, num_cols * block_size, (7, num_topk), generator=gen)
+        req_ids, block_table, topk = (
+            t.to(device=DEVICE_TYPE, dtype=torch.int32)
+            for t in (req_ids, block_table, topk)
+        )
+        converters = _staged_prefill_topk_converters(
+            req_ids, block_table, topk, block_size
+        )
+        # One backend for every layer, or a different one at each layer.
+        if int(torch.randint(0, 2, (1,), generator=gen)):
+            choices = [int(torch.randint(0, 3, (1,), generator=gen))] * num_layers
+        else:
+            choices = torch.randint(0, 3, (num_layers,), generator=gen).tolist()
+        for layer, choice in enumerate(choices):
+            result = index_group.convert_prefill_topk(
+                layer, block_table, converters[choice]
+            )
+            expected = converters[choice]()
+            if isinstance(expected, torch.Tensor):
+                assert torch.equal(result, expected)
+            else:
+                assert all(map(torch.equal, result, expected))
+            reused = layer > 0 and choice == choices[layer - 1]
+            assert (result is previous) == reused
+            previous = result
 
 
 class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):
