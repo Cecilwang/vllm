@@ -61,8 +61,7 @@ from vllm.v1.attention.ops.shardq import (
 )
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
-    build_hisparse_prefill_staging_plan,
-    hisparse_staging_block_capacity,
+    get_hisparse_prefill_staging_plan,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -598,15 +597,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
             staging_plan = None
             if self.vllm_config.attention_config.hisparse_config is not None:
-                staging_plan = build_hisparse_prefill_staging_plan(
-                    block_table,
-                    common_attn_metadata.seq_lens[num_decodes:],
+                staging_plan = get_hisparse_prefill_staging_plan(
+                    common_attn_metadata,
+                    num_decodes,
+                    num_prefills,
                     self.kv_cache_spec.block_size,
-                    hisparse_staging_block_capacity(
-                        seq_lens_cpu[num_decodes : num_decodes + num_prefills],
-                        self.kv_cache_spec.block_size,
-                    ),
-                    first_request=num_decodes,
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table

@@ -137,7 +137,9 @@ from vllm.v1.hisparse.runtime import (
     ResolvedHiSparseConfig,
     _has_hisparse_ops,
     build_hisparse_prefill_staging_plan,
+    get_hisparse_prefill_staging_plan,
     hisparse_prefill_staging_remap,
+    hisparse_staging_block_capacity,
 )
 from vllm.v1.hisparse.types import HiSparseRowMirror
 
@@ -256,6 +258,7 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_prefill_device_rows_stage_rows_gpu_row_ids_address",
     "test_hisparse_prefill_reuses_builder_staging_plan",
     "test_hisparse_prefill_staging_plan_masks_unused_blocks",
+    "test_hisparse_prefill_staging_plan_is_built_once_per_batch",
     "test_hisparse_prefill_staging_plan_resolves_device_sources",
     "test_hisparse_prefill_staging_remap",
     "test_hisparse_profiling_releases_device_storage",
@@ -4640,6 +4643,46 @@ def test_hisparse_prefill_device_sources_follow_each_device_group():
         }
         first_page, second_page = residency[group, 1, :2].tolist()
         assert staged == {5: first_page, 2: second_page}
+
+
+def test_hisparse_prefill_staging_plan_is_built_once_per_batch():
+    """The metadata builders of one batch's KV cache group (index-group
+    leaders and followers have different specs) share one staging plan, the
+    plan one builder would build; the next batch builds its own."""
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    block_size = 4
+    seq_lens = torch.tensor([9, 5, 8], dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        query_start_loc=torch.tensor([0, 1, 3, 5], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1, 3, 5], dtype=torch.int32),
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens.clone(),
+        num_reqs=3,
+        num_actual_tokens=5,
+        max_query_len=2,
+        max_seq_len=9,
+        block_table_tensor=torch.tensor(
+            [[3, 4, 7], [5, 2, 0], [5, 9, 0]], dtype=torch.int32
+        ),
+        slot_mapping=torch.zeros(5, dtype=torch.int64),
+    )
+
+    plan = get_hisparse_prefill_staging_plan(common, 1, 2, block_size)
+
+    assert get_hisparse_prefill_staging_plan(common, 1, 2, block_size) is plan
+    expected = build_hisparse_prefill_staging_plan(
+        common.block_table_tensor[1:],
+        seq_lens[1:],
+        block_size,
+        hisparse_staging_block_capacity(seq_lens[1:], block_size),
+        first_request=1,
+    )
+    for name in ("block_table", "row_ids", "dst_rows", "miss_mask"):
+        assert torch.equal(getattr(plan, name), getattr(expected, name))
+    assert plan.first_request == expected.first_request
+    next_batch = common.replace()
+    assert get_hisparse_prefill_staging_plan(next_batch, 1, 2, block_size) is not plan
 
 
 def _reference_prefill_gpu_sources(plan, device_state_rows, state_indices, dbs):

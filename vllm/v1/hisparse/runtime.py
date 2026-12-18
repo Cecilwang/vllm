@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -33,6 +34,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -454,7 +456,7 @@ def hisparse_prefill_staging_remap(
     return new_bt, row_ids
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class HiSparsePrefillStagingPlan:
     block_table: torch.Tensor
     row_ids: torch.Tensor
@@ -620,6 +622,43 @@ def build_hisparse_prefill_staging_plan(
         block_size=block_size,
         first_request=first_request,
     )
+
+
+# The last staging plan, its batch's common metadata and its parameters.
+_last_staging_plan: (
+    tuple[CommonAttentionMetadata, tuple[int, int, int], weakref.ref] | None
+) = None
+
+
+def get_hisparse_prefill_staging_plan(
+    common_attn_metadata: CommonAttentionMetadata,
+    num_decodes: int,
+    num_prefills: int,
+    block_size: int,
+) -> HiSparsePrefillStagingPlan:
+    """Build a batch's staging plan once for every metadata builder of its KV
+    cache group: they build from one `common_attn_metadata` (e.g. for
+    index-group leaders and followers, whose specs differ)."""
+    global _last_staging_plan
+    key = (num_decodes, num_prefills, block_size)
+    cached = _last_staging_plan
+    if cached is not None and cached[0] is common_attn_metadata and cached[1] == key:
+        plan = cached[2]()
+        if plan is not None:
+            return plan
+    seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+    assert seq_lens_cpu is not None
+    plan = build_hisparse_prefill_staging_plan(
+        common_attn_metadata.block_table_tensor[num_decodes:, ...],
+        common_attn_metadata.seq_lens[num_decodes:],
+        block_size,
+        hisparse_staging_block_capacity(
+            seq_lens_cpu[num_decodes : num_decodes + num_prefills], block_size
+        ),
+        first_request=num_decodes,
+    )
+    _last_staging_plan = (common_attn_metadata, key, weakref.ref(plan))
+    return plan
 
 
 def _has_hisparse_ops() -> bool:
