@@ -63,15 +63,22 @@ class HiSparseBackend:
         raise NotImplementedError
 
     def gather_device_rows(
-        self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
+        self, source: torch.Tensor, destination: torch.Tensor, rows: torch.Tensor
     ) -> None:
-        """Copy device rows into staging without changing their payload format."""
-        rows = row_ids.to(torch.long).clamp_min(0)
-        block_size = source.shape[1]
-        payload = source[rows // block_size, rows % block_size]
-        if payload.dtype != destination.dtype:
-            payload = payload.contiguous().view(destination.dtype)
-        destination.copy_(payload)
+        """Copy device rows into staging without changing their payload format.
+
+        `source` is a paged `[blocks, block_size, row_width]` cache with
+        contiguous rows, and `rows` index its rows in memory order: blocks
+        start `source.stride(0) // source.stride(1)` rows apart.
+        """
+        num_blocks, block_size, row_width = source.shape
+        block_stride = source.stride(0) // source.stride(1)
+        source_rows = source.as_strided(
+            ((num_blocks - 1) * block_stride + block_size, row_width), (row_width, 1)
+        )
+        torch.index_select(
+            source_rows, 0, rows, out=destination.view(source_rows.dtype)
+        )
 
     def is_current_stream_capturing(self) -> bool:
         raise NotImplementedError

@@ -465,10 +465,14 @@ class HiSparsePrefillStagingPlan:
     # Host rows with a device copy (revived GPU copies): the flat
     # device-cache row to read instead of DMAing from host, -1 for misses.
     gpu_row_ids: torch.Tensor | None = None
-    # Every device group's (gpu_row_ids, miss_mask) rows, and the residency
-    # table and device block size they were resolved from.
-    gpu_sources: tuple[torch.Tensor, torch.Tensor] | None = None
-    gpu_source_key: tuple[int, int] | None = None
+    # The device-cache row of each staged row in memory order (blocks
+    # `device_block_stride` rows apart), 0 for misses.
+    device_rows: torch.Tensor | None = None
+    # Every device group's (gpu_row_ids, device_rows, miss_mask) rows, and
+    # the residency table, device block size and block stride they were
+    # resolved from.
+    gpu_sources: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    gpu_source_key: tuple[int, int, int] | None = None
 
     def ensure_gpu_sources(
         self,
@@ -476,6 +480,7 @@ class HiSparsePrefillStagingPlan:
         device_group: int,
         state_indices: torch.Tensor,
         device_block_size: int,
+        device_block_stride: int | None = None,
     ) -> None:
         """Resolve which staged rows can be served from the device cache.
 
@@ -484,20 +489,25 @@ class HiSparsePrefillStagingPlan:
         request's state row. The plan resolves every device group at once,
         at its first call; each call selects `device_group`'s rows. Non-null
         device pages become miss_mask=0 rows gathered device-to-device by
-        `gather_prefill_cache`.
+        `gather_prefill_cache`. `device_block_stride` (default:
+        `device_block_size`) is the number of rows between device block
+        starts.
         """
-        source_key = (residency.data_ptr(), device_block_size)
+        if device_block_stride is None:
+            device_block_stride = device_block_size
+        source_key = (residency.data_ptr(), device_block_size, device_block_stride)
         if self.gpu_source_key != source_key:
             sources = self._resolve_gpu_sources(
-                residency, state_indices, device_block_size
+                residency, state_indices, device_block_size, device_block_stride
             )
             if sources is None:
                 return
             self.gpu_sources = sources
             self.gpu_source_key = source_key
         assert self.gpu_sources is not None
-        gpu_row_ids, miss_mask = self.gpu_sources
+        gpu_row_ids, device_rows, miss_mask = self.gpu_sources
         self.gpu_row_ids = gpu_row_ids[device_group : device_group + 1]
+        self.device_rows = device_rows[device_group]
         self.miss_mask = miss_mask[device_group : device_group + 1]
 
     def _resolve_gpu_sources(
@@ -505,7 +515,8 @@ class HiSparsePrefillStagingPlan:
         residency: torch.Tensor,
         state_indices: torch.Tensor,
         device_block_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        device_block_stride: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         block_size = self.block_size
         if device_block_size <= 0 or block_size % device_block_size != 0:
             return None
@@ -550,15 +561,18 @@ class HiSparsePrefillStagingPlan:
         )
         offsets = torch.arange(block_size, device=device)
         per_off_block = res_blocks[:, :, offsets // device_block_size]
-        gpu_rows = (
-            per_off_block * device_block_size + (offsets % device_block_size)[None, :]
-        )
+        page_offsets = offsets % device_block_size
+        gpu_rows = per_off_block * device_block_size + page_offsets
         # Block id 0 is the null block in both id spaces.
         valid_rows = self.row_ids.view(num_unique, block_size) >= 0
         hit = (per_off_block > 0) & (host_ids[:, None] > 0) & valid_rows
         gpu_row_ids = torch.where(hit, gpu_rows, -1).to(torch.int32)
         gpu_row_ids = gpu_row_ids.view(num_groups, -1)
-        return gpu_row_ids, ((gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
+        device_rows = torch.where(
+            hit, per_off_block * device_block_stride + page_offsets, 0
+        ).view(num_groups, -1)
+        miss_mask = ((gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
+        return gpu_row_ids, device_rows, miss_mask
 
 
 def hisparse_staging_block_capacity(seq_lens_cpu: torch.Tensor, block_size: int) -> int:
@@ -855,9 +869,9 @@ class HiSparseRuntime:
             dtype=kv_cache.dtype,
             device=plan.block_table.device,
         )[:num_blocks]
-        if plan.gpu_row_ids is not None and device_cache is not None:
+        if plan.device_rows is not None and device_cache is not None:
             self.backend.gather_device_rows(
-                device_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
+                device_cache, staged.view(-1, row_width), plan.device_rows
             )
         self.cache_ops.hisparse_gather_plan(
             kv_cache.view(-1, row_width),
@@ -1285,6 +1299,7 @@ class HiSparseCacheHandle:
             self.runtime.device_group_index,
             state_indices[plan.first_request :],
             self.view.block_size,
+            self.view.attention_block_stride,
         )
 
     def stage_prefill_rows(

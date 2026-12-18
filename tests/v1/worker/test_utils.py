@@ -66,9 +66,9 @@ def test_hisparse_device_gather_preserves_stride_and_payload(packed_bytes):
         source = source.view(torch.uint8)
     destination = torch.empty((4, 4), dtype=torch.float32)
 
-    HiSparseBackend().gather_device_rows(
-        source, destination, torch.tensor([3, 0, 2, -1])
-    )
+    # Blocks start 3 rows apart.
+    rows = torch.tensor([4, 0, 3, 0])
+    HiSparseBackend().gather_device_rows(source, destination, rows)
 
     torch.testing.assert_close(destination, expected, rtol=0, atol=0)
 

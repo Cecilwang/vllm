@@ -129,7 +129,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops import flashmla
 from vllm.v1.hisparse import runtime as hisparse_runtime
-from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.backend import HiSparseBackend, get_hisparse_backend
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseRuntime,
@@ -253,6 +253,7 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_newest_write_and_recycled_slot_invalidation",
     "test_hisparse_prefill_device_sources_follow_each_device_group",
     "test_hisparse_prefill_device_sources_of_all_groups_match_per_group",
+    "test_hisparse_prefill_device_rows_stage_rows_gpu_row_ids_address",
     "test_hisparse_prefill_reuses_builder_staging_plan",
     "test_hisparse_prefill_staging_plan_masks_unused_blocks",
     "test_hisparse_prefill_staging_plan_resolves_device_sources",
@@ -4725,6 +4726,45 @@ def test_hisparse_prefill_device_sources_of_all_groups_match_per_group(seed):
         assert plan.gpu_sources is sources
 
 
+def _reference_gather_device_rows(source, destination, row_ids):
+    """`HiSparseBackend.gather_device_rows` before it took memory-order rows."""
+    rows = row_ids.to(torch.long).clamp_min(0)
+    block_size = source.shape[1]
+    destination.copy_(source[rows // block_size, rows % block_size])
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_hisparse_prefill_device_rows_stage_rows_gpu_row_ids_address(seed):
+    """Staging by `device_rows` copies the device rows `gpu_row_ids` address,
+    for every device group, from a cache whose blocks interleave with other
+    layers' rows."""
+    num_groups, num_blocks, row_width = 1 + seed % 3, 40, 8
+    plan, residency, state_indices, dbs, gen = _random_prefill_staging_case(
+        seed, 4, num_groups
+    )
+    block_stride = dbs + 3
+    backing = torch.randint(
+        -(2**31),
+        2**31 - 1,
+        (num_blocks * block_stride * row_width,),
+        dtype=torch.int32,
+        generator=gen,
+    )
+    device_cache = backing.as_strided(
+        (num_blocks, dbs, row_width), (block_stride * row_width, row_width, 1)
+    )
+
+    for group in range(num_groups):
+        plan.ensure_gpu_sources(residency, group, state_indices, dbs, block_stride)
+
+        assert plan.gpu_row_ids is not None and plan.device_rows is not None
+        staged = torch.empty((plan.row_ids.shape[1], row_width), dtype=torch.int32)
+        expected = torch.empty_like(staged)
+        HiSparseBackend().gather_device_rows(device_cache, staged, plan.device_rows)
+        _reference_gather_device_rows(device_cache, expected, plan.gpu_row_ids[0])
+        assert torch.equal(staged, expected)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     ("row_width", "kv_dtype"),
@@ -6295,7 +6335,9 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
             request_state_indices=torch.tensor([0], dtype=torch.int32),
             device_group_index=0,
         ),
-        view=SimpleNamespace(cache=device_cache, block_size=1),
+        view=SimpleNamespace(
+            cache=device_cache, block_size=1, attention_block_stride=1
+        ),
         block_table=residency[0],
         residency=residency,
     )
@@ -6455,7 +6497,9 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
     device_cache = torch.empty((2, 4, 656), dtype=torch.uint8)
     ready = MagicMock()
     cache = _StubHiSparseCacheHandle(
-        view=SimpleNamespace(cache=device_cache, block_size=4),
+        view=SimpleNamespace(
+            cache=device_cache, block_size=4, attention_block_stride=4
+        ),
         residency=torch.tensor([[[2, 3]]], dtype=torch.int32),
         runtime=SimpleNamespace(
             request_state_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
