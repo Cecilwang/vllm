@@ -944,6 +944,275 @@ __global__ void hisparse_gather_compact_kernel(
   }
 }
 
+#ifndef USE_ROCM
+// Sharded prefill staging (experiment, AIA-4490). Every TP rank holds the
+// same staging plan, and the host pool holds the same rows for every rank. The
+// owner of a host row, (host row / owner_block_size) % world, reads it once
+// from host memory and stores it into its own staging buffer and into the
+// landing buffer of every peer, at the same staged row. Staged rows at or past
+// landing_rows have no landing slot: every rank reads those itself.
+//
+// state (per rank, uint64): [0] push blocks done, [1] plan fingerprint
+// accumulator, [2] this rank's fingerprint | 1, [3] wait generation,
+// [4] published generation, [5] wait blocks done, [6] verdict (0: the peers'
+// plans are equal; 1: a plan differs; 2: a peer did not signal in time).
+// pads (per rank, symmetric memory, uint64 [world]): pads[r] holds rank r's
+// fingerprint | 1 until this rank consumes it.
+// stats (per rank, uint64): [0] calls, [1] owned rows, [2] overflow rows,
+// [3] rows from landing, [4] rows a non-owner read from the host (fallback),
+// [5] plan mismatches, [6] timeouts.
+constexpr int kShardMaxPeers = 7;
+constexpr int kShardDone = 0, kShardFp = 1, kShardMine = 2, kShardGen = 3,
+              kShardPub = 4, kShardWaitDone = 5, kShardVerdict = 6;
+constexpr int kStatCalls = 0, kStatOwned = 1, kStatOverflow = 2,
+              kStatLanding = 3, kStatFallback = 4, kStatMismatch = 5,
+              kStatTimeout = 6;
+
+__device__ __forceinline__ uint64_t shard_globaltimer() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+// splitmix64 of one planned host row; the XOR of all rows is independent of
+// the order in which the blocks visit them.
+__device__ __forceinline__ uint64_t shard_mix(uint64_t col, uint64_t g,
+                                              uint64_t d) {
+  uint64_t x = (col << 42) ^ (g << 21) ^ d ^ 0x9E3779B97F4A7C15ull;
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBull;
+  x ^= x >> 31;
+  return x;
+}
+
+// copy_row_warp's 16-byte path, also storing every vector into `num_peers`
+// peer rows. Rows are 16-byte aligned (checked by the host function).
+__device__ __forceinline__ void copy_row_warp_push(int lane_id, const char* src,
+                                                   char* dst,
+                                                   char* const* peer_dst,
+                                                   int num_peers,
+                                                   int64_t row_bytes) {
+  const int64_t num_vec = row_bytes / 16;
+  const vec16_t* src4 = reinterpret_cast<const vec16_t*>(src);
+  vec16_t* dst4 = reinterpret_cast<vec16_t*>(dst);
+  constexpr int64_t kChunk = static_cast<int64_t>(kCopyVecsPerLane) * kWarpSize;
+  for (int64_t chunk = 0; chunk < num_vec; chunk += kChunk) {
+    vec16_t vals[kCopyVecsPerLane];
+#pragma unroll
+    for (int i = 0; i < kCopyVecsPerLane; ++i) {
+      const int64_t j = chunk + lane_id + i * kWarpSize;
+      if (j < num_vec) {
+        vals[i] = HISPARSE_LOAD_CG(src4 + j);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kCopyVecsPerLane; ++i) {
+      const int64_t j = chunk + lane_id + i * kWarpSize;
+      if (j < num_vec) {
+        HISPARSE_STORE_CG(dst4 + j, vals[i]);
+        for (int p = 0; p < num_peers; ++p) {
+          HISPARSE_STORE_CG(reinterpret_cast<vec16_t*>(peer_dst[p]) + j,
+                            vals[i]);
+        }
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void shard_load_row(int lane_id,
+                                               const char* host_cache,
+                                               int32_t g, int64_t host_rows,
+                                               char* dst, int64_t row_bytes) {
+  if (g < host_rows) {
+    copy_row_warp(lane_id, host_cache + static_cast<int64_t>(g) * row_bytes,
+                  dst, row_bytes);
+  } else {
+    zero_row_warp(lane_id, dst, row_bytes);
+  }
+}
+
+// Kernel A: the owner's host rows -> own staging + every peer's landing; then
+// the last block publishes this rank's plan fingerprint and signals the peers.
+__global__ __launch_bounds__(1024) void hisparse_shard_push_kernel(
+    const char* __restrict__ host_cache, char* __restrict__ staged,
+    const int32_t* __restrict__ row_ids, const int32_t* __restrict__ dst_rows,
+    const int32_t* __restrict__ miss_mask,
+    const int64_t* __restrict__ peer_landing,
+    const int64_t* __restrict__ peer_pads, const int32_t num_peers,
+    const int32_t rank, const int32_t world, const int32_t owner_block_size,
+    const int64_t landing_rows, const int64_t host_rows,
+    const int64_t staged_rows, const int64_t row_bytes, const int32_t num_cols,
+    unsigned long long* __restrict__ state,
+    unsigned long long* __restrict__ stats, const uint64_t timeout_ns) {
+  const int num_warps = blockDim.x / kWarpSize;
+  const int warp_id = threadIdx.x / kWarpSize;
+  const int lane_id = threadIdx.x % kWarpSize;
+  unsigned long long fingerprint = 0, owned = 0, overflow = 0;
+  char* peer_dst[kShardMaxPeers];
+  for (int col = blockIdx.x * num_warps + warp_id; col < num_cols;
+       col += gridDim.x * num_warps) {
+    if (miss_mask[col] == 0) continue;
+    const int32_t g = row_ids[col];
+    const int32_t d = dst_rows[col];
+    if (g < 0 || d < 0 || d >= staged_rows) continue;
+    fingerprint ^= shard_mix(col, g, d);
+    char* dst = staged + static_cast<int64_t>(d) * row_bytes;
+    if (d >= landing_rows) {
+      ++overflow;
+      shard_load_row(lane_id, host_cache, g, host_rows, dst, row_bytes);
+      continue;
+    }
+    if ((g / owner_block_size) % world != rank) continue;
+    ++owned;
+    for (int p = 0; p < num_peers; ++p) {
+      peer_dst[p] = reinterpret_cast<char*>(peer_landing[p]) +
+                    static_cast<int64_t>(d) * row_bytes;
+    }
+    if (g < host_rows) {
+      copy_row_warp_push(lane_id,
+                         host_cache + static_cast<int64_t>(g) * row_bytes, dst,
+                         peer_dst, num_peers, row_bytes);
+    } else {
+      zero_row_warp(lane_id, dst, row_bytes);
+      for (int p = 0; p < num_peers; ++p) {
+        zero_row_warp(lane_id, peer_dst[p], row_bytes);
+      }
+    }
+  }
+  if (lane_id == 0 && (fingerprint | owned | overflow) != 0) {
+    atomicXor(&state[kShardFp], fingerprint);
+    atomicAdd(&stats[kStatOwned], owned);
+    atomicAdd(&stats[kStatOverflow], overflow);
+  }
+  // Every thread orders its peer stores before the block reports done.
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const unsigned long long total = gridDim.x;
+  if (atomicAdd(&state[kShardDone], 1ull) != total - 1) return;
+  state[kShardDone] = 0ull;
+  const unsigned long long mine = atomicExch(&state[kShardFp], 0ull) | 1ull;
+  state[kShardMine] = mine;
+  atomicAdd(&stats[kStatCalls], 1ull);
+  __threadfence_system();
+  const uint64_t deadline = shard_globaltimer() + timeout_ns;
+  for (int p = 0; p < num_peers; ++p) {
+    auto* slot = reinterpret_cast<unsigned long long*>(peer_pads[p]) + rank;
+    // The slot is free once the peer consumed this rank's previous signal.
+    while (atomicCAS_system(slot, 0ull, mine) != 0ull) {
+      if (shard_globaltimer() > deadline) {
+        atomicAdd(&stats[kStatTimeout], 1ull);
+        break;
+      }
+    }
+  }
+}
+
+// Kernel B: device rows first (no wait), then the peers' signals, then the
+// non-owned host rows from landing (or from the host if a peer's plan
+// differs or a peer did not signal).
+__global__ __launch_bounds__(1024) void hisparse_shard_wait_copy_kernel(
+    const char* __restrict__ host_cache, const char* __restrict__ landing,
+    char* __restrict__ staged, const char* __restrict__ device_cache,
+    const int64_t* __restrict__ device_rows,
+    const int32_t* __restrict__ row_ids, const int32_t* __restrict__ dst_rows,
+    const int32_t* __restrict__ miss_mask,
+    unsigned long long* __restrict__ pads, const int32_t* __restrict__ peers,
+    const int32_t num_peers, const int32_t rank, const int32_t world,
+    const int32_t owner_block_size, const int64_t landing_rows,
+    const int64_t host_rows, const int64_t staged_rows, const int64_t row_bytes,
+    const int32_t num_cols, unsigned long long* __restrict__ state,
+    unsigned long long* __restrict__ stats, const uint64_t timeout_ns) {
+  const int num_warps = blockDim.x / kWarpSize;
+  const int warp_id = threadIdx.x / kWarpSize;
+  const int lane_id = threadIdx.x % kWarpSize;
+  const int col_start = blockIdx.x * num_warps + warp_id;
+  const int col_stride = gridDim.x * num_warps;
+  // Device rows, as gather_device_rows: staged row i <- device row
+  // device_rows[i] for every row that is not read from the host.
+  if (device_cache != nullptr) {
+    for (int col = col_start; col < num_cols; col += col_stride) {
+      if (miss_mask[col] != 0) continue;
+      copy_row_warp(lane_id, device_cache + device_rows[col] * row_bytes,
+                    staged + static_cast<int64_t>(col) * row_bytes, row_bytes);
+    }
+  }
+  __shared__ unsigned long long s_verdict;
+  if (threadIdx.x == 0) {
+    const unsigned long long gen = atomicAdd(&state[kShardGen], 0ull);
+    const uint64_t deadline = shard_globaltimer() + timeout_ns;
+    if (blockIdx.x == 0) {
+      const unsigned long long mine = state[kShardMine];
+      unsigned long long verdict = 0;
+      for (int p = 0; p < num_peers; ++p) {
+        unsigned long long* slot = pads + peers[p];
+        // Poll with plain loads; only the consuming exchange is atomic, so
+        // the poll does not contend with the peer's remote CAS.
+        while (*reinterpret_cast<volatile unsigned long long*>(slot) == 0ull) {
+          if (shard_globaltimer() > deadline) break;
+        }
+        const unsigned long long value = atomicExch_system(slot, 0ull);
+        if (value == 0ull) {
+          verdict = 2;
+          atomicAdd(&stats[kStatTimeout], 1ull);
+        } else if (value != mine && verdict == 0) {
+          verdict = 1;
+        }
+      }
+      if (verdict == 1) atomicAdd(&stats[kStatMismatch], 1ull);
+      __threadfence_system();
+      state[kShardVerdict] = verdict;
+      __threadfence();
+      atomicExch(&state[kShardPub], gen + 1ull);
+      s_verdict = verdict;
+    } else {
+      bool published = true;
+      while (*reinterpret_cast<volatile unsigned long long*>(&state[kShardPub]) !=
+             gen + 1ull) {
+        if (shard_globaltimer() > deadline) {
+          published = false;
+          break;
+        }
+      }
+      __threadfence_system();
+      // Without the leader's verdict, read the rows from the host.
+      s_verdict = published ? atomicAdd(&state[kShardVerdict], 0ull) : 2ull;
+    }
+  }
+  __syncthreads();
+  const bool from_landing = s_verdict == 0;
+  unsigned long long landed = 0, fallback = 0;
+  for (int col = col_start; col < num_cols; col += col_stride) {
+    if (miss_mask[col] == 0) continue;
+    const int32_t g = row_ids[col];
+    const int32_t d = dst_rows[col];
+    if (g < 0 || d < 0 || d >= staged_rows || d >= landing_rows) continue;
+    if ((g / owner_block_size) % world == rank) continue;
+    char* dst = staged + static_cast<int64_t>(d) * row_bytes;
+    if (from_landing) {
+      ++landed;
+      copy_row_warp(lane_id, landing + static_cast<int64_t>(d) * row_bytes,
+                    dst, row_bytes);
+    } else {
+      ++fallback;
+      shard_load_row(lane_id, host_cache, g, host_rows, dst, row_bytes);
+    }
+  }
+  if (lane_id == 0 && (landed | fallback) != 0) {
+    atomicAdd(&stats[kStatLanding], landed);
+    atomicAdd(&stats[kStatFallback], fallback);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      atomicAdd(&state[kShardWaitDone], 1ull) == gridDim.x - 1) {
+    state[kShardWaitDone] = 0ull;
+    atomicAdd(&state[kShardGen], 1ull);
+  }
+}
+#endif  // USE_ROCM
+
 // One block per (written token, index group): drop the group's hot copy of
 // the token's rewritten host slot.
 __global__ void hisparse_invalidate_written_slots_kernel(
@@ -1502,4 +1771,171 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
       miss_hot_indices.const_data_ptr<int32_t>(),
       miss_counts.const_data_ptr<int32_t>(), host_rows, hot_rows, row_bytes,
       hot_block_stride, hot_block_size, top_k, num_rows);
+}
+
+namespace {
+
+struct ShardPlanArgs {
+  const int32_t* row_ids;
+  const int32_t* dst_rows;
+  const int32_t* miss_mask;
+  int32_t num_cols;
+};
+
+ShardPlanArgs check_shard_plan(torch::stable::Tensor const& row_ids,
+                               torch::stable::Tensor const& dst_rows,
+                               torch::stable::Tensor const& miss_mask) {
+  STD_TORCH_CHECK(row_ids.is_cuda() && dst_rows.is_cuda() && miss_mask.is_cuda(),
+                  "plan tensors must be on CUDA");
+  STD_TORCH_CHECK(
+      row_ids.scalar_type() == torch::headeronly::ScalarType::Int &&
+          dst_rows.scalar_type() == torch::headeronly::ScalarType::Int &&
+          miss_mask.scalar_type() == torch::headeronly::ScalarType::Int,
+      "plan tensors must be int32");
+  STD_TORCH_CHECK(row_ids.is_contiguous() && dst_rows.is_contiguous() &&
+                      miss_mask.is_contiguous() &&
+                      row_ids.numel() == dst_rows.numel() &&
+                      row_ids.numel() == miss_mask.numel(),
+                  "plan tensors must be contiguous with one entry per column");
+  return {row_ids.const_data_ptr<int32_t>(), dst_rows.const_data_ptr<int32_t>(),
+          miss_mask.const_data_ptr<int32_t>(),
+          static_cast<int32_t>(row_ids.numel())};
+}
+
+void check_u64(torch::stable::Tensor const& t, const char* name, int64_t n) {
+  STD_TORCH_CHECK(t.is_cuda() && t.is_contiguous() &&
+                      t.scalar_type() == torch::headeronly::ScalarType::Long &&
+                      t.numel() >= n,
+                  name, " must be a contiguous int64 CUDA tensor of >= ", n,
+                  " entries");
+}
+
+}  // namespace
+
+void hisparse_shard_push(torch::stable::Tensor const& host_cache,
+                         torch::stable::Tensor& staged,
+                         torch::stable::Tensor const& row_ids,
+                         torch::stable::Tensor const& dst_rows,
+                         torch::stable::Tensor const& miss_mask,
+                         torch::stable::Tensor const& peer_landing,
+                         torch::stable::Tensor const& peer_pads, int64_t rank,
+                         int64_t world, int64_t owner_block_size,
+                         int64_t landing_rows, torch::stable::Tensor& state,
+                         torch::stable::Tensor& stats, int64_t timeout_ns) {
+#ifdef USE_ROCM
+  STD_TORCH_CHECK(false, "hisparse_shard_push is CUDA only");
+#else
+  const char* host_ptr = pinned_host_device_pointer(host_cache);
+  STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
+  STD_TORCH_CHECK(staged.is_cuda() && staged.is_contiguous(),
+                  "staged must be a contiguous CUDA tensor");
+  const int64_t row_bytes = staged.size(-1) * staged.element_size();
+  STD_TORCH_CHECK(row_bytes % 16 == 0, "KV rows must be 16-byte aligned");
+  const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
+  const ShardPlanArgs plan = check_shard_plan(row_ids, dst_rows, miss_mask);
+  const int64_t num_peers = peer_landing.numel();
+  STD_TORCH_CHECK(world >= 1 && rank >= 0 && rank < world &&
+                      num_peers == world - 1 && num_peers <= kShardMaxPeers &&
+                      peer_pads.numel() == num_peers && owner_block_size > 0,
+                  "invalid shard group");
+  check_u64(peer_landing, "peer_landing", num_peers);
+  check_u64(peer_pads, "peer_pads", num_peers);
+  check_u64(state, "state", 7);
+  check_u64(stats, "stats", 7);
+  if (plan.num_cols == 0) return;
+  constexpr int kBlockSize = 1024;
+  constexpr int kNumWarps = kBlockSize / kWarpSize;
+  constexpr int kTargetBlocks = 256;
+  const int blocks = std::min(
+      kTargetBlocks, std::max(1, (plan.num_cols + kNumWarps - 1) / kNumWarps));
+  const int64_t staged_rows = staged.numel() * staged.element_size() / row_bytes;
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      staged.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  hisparse_shard_push_kernel<<<blocks, kBlockSize, 0, stream>>>(
+      host_ptr, static_cast<char*>(staged.mutable_data_ptr()), plan.row_ids,
+      plan.dst_rows, plan.miss_mask, peer_landing.const_data_ptr<int64_t>(),
+      peer_pads.const_data_ptr<int64_t>(), static_cast<int32_t>(num_peers),
+      static_cast<int32_t>(rank), static_cast<int32_t>(world),
+      static_cast<int32_t>(owner_block_size), landing_rows, host_rows,
+      staged_rows, row_bytes, plan.num_cols,
+      reinterpret_cast<unsigned long long*>(state.mutable_data_ptr<int64_t>()),
+      reinterpret_cast<unsigned long long*>(stats.mutable_data_ptr<int64_t>()),
+      static_cast<uint64_t>(timeout_ns));
+#endif
+}
+
+void hisparse_shard_wait_copy(
+    torch::stable::Tensor const& host_cache,
+    torch::stable::Tensor const& landing, torch::stable::Tensor& staged,
+    std::optional<torch::stable::Tensor> const& device_cache,
+    std::optional<torch::stable::Tensor> const& device_rows,
+    torch::stable::Tensor const& row_ids, torch::stable::Tensor const& dst_rows,
+    torch::stable::Tensor const& miss_mask, torch::stable::Tensor& pads,
+    torch::stable::Tensor const& peers, int64_t rank, int64_t world,
+    int64_t owner_block_size, int64_t landing_rows,
+    torch::stable::Tensor& state, torch::stable::Tensor& stats,
+    int64_t timeout_ns) {
+#ifdef USE_ROCM
+  STD_TORCH_CHECK(false, "hisparse_shard_wait_copy is CUDA only");
+#else
+  const char* host_ptr = pinned_host_device_pointer(host_cache);
+  STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
+  STD_TORCH_CHECK(staged.is_cuda() && staged.is_contiguous() &&
+                      landing.is_cuda() && landing.is_contiguous(),
+                  "staged and landing must be contiguous CUDA tensors");
+  const int64_t row_bytes = staged.size(-1) * staged.element_size();
+  STD_TORCH_CHECK(row_bytes % 16 == 0, "KV rows must be 16-byte aligned");
+  STD_TORCH_CHECK(landing.numel() * landing.element_size() >=
+                      landing_rows * row_bytes,
+                  "landing is smaller than landing_rows rows");
+  const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
+  const ShardPlanArgs plan = check_shard_plan(row_ids, dst_rows, miss_mask);
+  STD_TORCH_CHECK(peers.is_cuda() && peers.is_contiguous() &&
+                      peers.scalar_type() == torch::headeronly::ScalarType::Int &&
+                      peers.numel() == world - 1 && world - 1 <= kShardMaxPeers,
+                  "peers must list the world - 1 peer ranks as int32");
+  check_u64(pads, "pads", world);
+  check_u64(state, "state", 7);
+  check_u64(stats, "stats", 7);
+  const char* device_ptr = nullptr;
+  const int64_t* device_rows_ptr = nullptr;
+  if (device_cache.has_value() && device_rows.has_value()) {
+    STD_TORCH_CHECK(device_cache->is_cuda() &&
+                        device_rows->scalar_type() ==
+                            torch::headeronly::ScalarType::Long &&
+                        device_rows->is_cuda() && device_rows->is_contiguous() &&
+                        device_rows->numel() >= plan.num_cols,
+                    "device_rows must be int64 CUDA with one entry per column");
+    STD_TORCH_CHECK(device_cache->size(-1) * device_cache->element_size() ==
+                        row_bytes,
+                    "device rows must match the staged row width");
+    device_ptr = static_cast<const char*>(device_cache->const_data_ptr());
+    device_rows_ptr = device_rows->const_data_ptr<int64_t>();
+  }
+  if (plan.num_cols == 0) return;
+  constexpr int kBlockSize = 1024;
+  constexpr int kNumWarps = kBlockSize / kWarpSize;
+  // At most one 1024-thread block per SM on SM90, so the blocks that wait
+  // for the leader block's verdict stay resident with it.
+  constexpr int kTargetBlocks = 128;
+  const int blocks = std::min(
+      kTargetBlocks, std::max(1, (plan.num_cols + kNumWarps - 1) / kNumWarps));
+  const int64_t staged_rows = staged.numel() * staged.element_size() / row_bytes;
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      staged.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  hisparse_shard_wait_copy_kernel<<<blocks, kBlockSize, 0, stream>>>(
+      host_ptr, static_cast<const char*>(landing.const_data_ptr()),
+      static_cast<char*>(staged.mutable_data_ptr()), device_ptr,
+      device_rows_ptr, plan.row_ids, plan.dst_rows, plan.miss_mask,
+      reinterpret_cast<unsigned long long*>(pads.mutable_data_ptr<int64_t>()),
+      peers.const_data_ptr<int32_t>(), static_cast<int32_t>(world - 1),
+      static_cast<int32_t>(rank), static_cast<int32_t>(world),
+      static_cast<int32_t>(owner_block_size), landing_rows, host_rows,
+      staged_rows, row_bytes, plan.num_cols,
+      reinterpret_cast<unsigned long long*>(state.mutable_data_ptr<int64_t>()),
+      reinterpret_cast<unsigned long long*>(stats.mutable_data_ptr<int64_t>()),
+      static_cast<uint64_t>(timeout_ns));
+#endif
 }

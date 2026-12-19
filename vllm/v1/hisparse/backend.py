@@ -152,6 +152,9 @@ class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
 
 
 _GATHER_OPS = ("hisparse_gather_plan", "hisparse_gather_compact")
+# Experiment only (AIA-4490): the sharded staging ops, from the library when it
+# has them (a library without them leaves sharded staging off).
+SHARD_OPS = ("hisparse_shard_push", "hisparse_shard_wait_copy")
 
 
 class _GatherOpsOverride:
@@ -162,7 +165,7 @@ class _GatherOpsOverride:
         self._gather_ops = gather_ops
 
     def __getattr__(self, name: str) -> Any:
-        if name in _GATHER_OPS:
+        if name in _GATHER_OPS or name in SHARD_OPS:
             return getattr(self._gather_ops, name)
         return getattr(torch.ops._C_cache_ops, name)
 
@@ -179,8 +182,7 @@ def _cuda_cache_ops() -> Any:
         return torch.ops._C_cache_ops
     if lib is None or ns is None:
         raise RuntimeError(
-            "VLLM_HISPARSE_GATHER_LIB and VLLM_HISPARSE_GATHER_NS must be set "
-            "together."
+            "VLLM_HISPARSE_GATHER_LIB and VLLM_HISPARSE_GATHER_NS must be set together."
         )
     torch.ops.load_library(lib)
     gather_ops = getattr(torch.ops, ns)

@@ -25,6 +25,7 @@ from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d, new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.sharded_staging import get_sharded_staging
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -908,6 +909,17 @@ class HiSparseRuntime:
             dtype=kv_cache.dtype,
             device=plan.block_table.device,
         )[:num_blocks]
+        sharded = get_sharded_staging(self.cache_ops, staged)
+        if sharded is not None:
+            sharded.stage(
+                self.cache_ops,
+                self.backend,
+                kv_cache.view(-1, row_width),
+                staged,
+                plan,
+                device_cache,
+            )
+            return staged
         if plan.device_rows is not None and device_cache is not None:
             self.backend.gather_device_rows(
                 device_cache, staged.view(-1, row_width), plan.device_rows

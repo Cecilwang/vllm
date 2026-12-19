@@ -235,6 +235,8 @@ if TYPE_CHECKING:
     VLLM_HISPARSE_GATHER_LIB: str | None = None
     VLLM_HISPARSE_GATHER_NS: str | None = None
     VLLM_HISPARSE_RESIDUAL_SP: bool = True
+    VLLM_HISPARSE_SHARDED_STAGING: str = "0"
+    VLLM_HISPARSE_SHARDED_STAGING_ROWS: int = 131072
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1830,6 +1832,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HISPARSE_RESIDUAL_SP": lambda: bool(
         int(os.getenv("VLLM_HISPARSE_RESIDUAL_SP", "1"))
     ),
+    # Experiment only (AIA-4490, not for upstream): shard the host rows of a
+    # staged HiSparse prefill across the TP ranks. "0": off; "1": on; "check":
+    # on, and also stage without sharding and compare the bytes (slow).
+    "VLLM_HISPARSE_SHARDED_STAGING": env_with_choices(
+        "VLLM_HISPARSE_SHARDED_STAGING", "0", ["0", "1", "check"]
+    ),
+    # Staged rows that have a landing slot in every rank's landing buffer
+    # (symmetric memory, rows x KV row bytes). Rows past it are read from the
+    # host by every rank.
+    "VLLM_HISPARSE_SHARDED_STAGING_ROWS": lambda: int(
+        os.getenv("VLLM_HISPARSE_SHARDED_STAGING_ROWS", "131072")
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
@@ -2634,6 +2648,9 @@ def compile_factors() -> dict[str, object]:
         # HiSparse gather ops library: custom ops called at run time.
         "VLLM_HISPARSE_GATHER_LIB",
         "VLLM_HISPARSE_GATHER_NS",
+        # Sharded HiSparse prefill staging: run-time custom ops only.
+        "VLLM_HISPARSE_SHARDED_STAGING",
+        "VLLM_HISPARSE_SHARDED_STAGING_ROWS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
