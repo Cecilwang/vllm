@@ -478,6 +478,50 @@ def test_plan_overflow_keeps_the_host_copy(tmp_path):
     assert int(counts_t.sum()) == stats["ssd_overflow_entries"]
 
 
+def test_plan_hashes_tell_slot_plans_and_topk_order_apart():
+    # TP ranks can swap the same host rows into other hot slots, and get the
+    # same top-k in another order: the decode top-k writes in atomic order.
+    geometry = SSDReadGeometry(
+        row_bytes=ROW_BYTES, block_size=BLOCK_SIZE, num_layers=1, alignment=4096
+    )
+
+    def hashes(device, topk):
+        plan = HiSparseSSDReadPlan(
+            geometry,
+            max_rows=3,
+            top_k=4,
+            staging_slots=16,
+            read_window_rows=16,
+            device="cpu",
+        )
+        plan.plan(
+            torch.tensor([[5, 9, 0, 0], [7, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.int32),
+            torch.tensor(device, dtype=torch.int32),
+            torch.tensor([2, 1, 0], dtype=torch.int32),
+            torch.full((8,), -1, dtype=torch.int32),
+            torch.tensor(topk, dtype=torch.int32),
+            torch.tensor([2], dtype=torch.int32),
+        )
+        stats = dict(zip(SSD_STAT_NAMES, plan.stats.tolist()))
+        return [stats[name] for name in names]
+
+    names = ("swap_entry_hash", "swap_slot_hash", "topk_set_hash", "topk_order_hash")
+
+    device = [[100, 101, 0, 0], [102, 0, 0, 0], [0, 0, 0, 0]]
+    topk = [[10, 20, 30, -1], [11, 21, -1, -1], [1, 2, 3, 4]]
+    base = hashes(device, topk)
+    assert all(base)
+    # Row 2 is padding (num_valid_rows=2): its top-k does not count.
+    assert hashes(device, topk[:2] + [[5, 6, 7, 8]]) == base
+    # The same swaps into exchanged hot slots.
+    swapped = hashes([[101, 100, 0, 0]] + device[1:], topk)
+    assert swapped[0] == base[0] and swapped[1] != base[1]
+    # The same top-k in another order, then another top-k.
+    reordered = hashes(device, [[30, 10, 20, -1]] + topk[1:])
+    assert reordered[:3] == base[:3] and reordered[3] != base[3]
+    assert hashes(device, [[10, 20, 31, -1]] + topk[1:])[2] != base[2]
+
+
 def _coordinator(pages, synced):
     blocks = {
         request_id: [SimpleNamespace(block_id=b) for b in ids]

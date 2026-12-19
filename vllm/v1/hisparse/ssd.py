@@ -71,6 +71,12 @@ SSD_STAT_NAMES = (
     "swap_entries",  # every host-to-GPU swap entry, host and SSD (same unit)
     "verify_checked",  # SSD-served entries compared with the host copy
     "verify_mismatch",  # of those, rows that differ from the host copy
+    # Order-free hash of every swap entry (host row, hot row): the slot plan.
+    "swap_slot_hash",
+    # Hashes of the step's logical top-k (request row, token), the resolver's
+    # input: order-free, and weighted by each entry's top-k position.
+    "topk_set_hash",
+    "topk_order_hash",
 )
 _STAT = {name: i for i, name in enumerate(SSD_STAT_NAMES)}
 # Odd 64-bit multiplier for swap_entry_hash (wraps in int64).
@@ -305,6 +311,9 @@ class HiSparseSSDReadPlan:
         self.requests = torch.zeros(staging_slots + 1, 3, **i64)
         self.stats = torch.zeros(len(SSD_STAT_NAMES), **i64)
         self._columns = torch.arange(top_k, **i64)
+        # Top-k hash keys: row + 1 per row, and top-k position + 1.
+        self._row_key = torch.arange(1, max_rows + 1, **i32)
+        self._column_weight = self._columns + 1
         self._run_index = torch.arange(staging_slots + 1, **i64)
         self._row_index = torch.arange(max_rows, **i64)
         self._row_base = self._row_index[:, None] * top_k
@@ -331,6 +340,8 @@ class HiSparseSSDReadPlan:
         device_rows: torch.Tensor,
         counts: torch.Tensor,
         extent_of: torch.Tensor,
+        topk_indices: torch.Tensor | None = None,
+        num_valid_rows: torch.Tensor | None = None,
     ) -> None:
         """Move rows of SSD-resident pages from the swap plan to the SSD plan.
 
@@ -342,6 +353,9 @@ class HiSparseSSDReadPlan:
             counts: [R] int32 valid entries per row; rewritten.
             extent_of: [num_host_blocks] int32, the file extent of each page on
                 SSD, -1 for pages only on the host.
+            topk_indices: [R, top_k] int32 logical top-k the swap plan was
+                resolved from (-1: none), for the top-k hashes only.
+            num_valid_rows: [1] int32, rows of the step past padding.
 
         """
         geometry = self.geometry
@@ -362,6 +376,18 @@ class HiSparseSSDReadPlan:
             * _HASH_MULTIPLIER,
             0,
         ).sum()
+        slot_hash = torch.where(valid, (rows + 1) * (device_rows + 1), 0).sum()
+        topk_set_hash = topk_order_hash = torch.zeros_like(entry_hash)
+        if topk_indices is not None:
+            assert topk_indices.shape == host_rows.shape
+            in_step = topk_indices >= 0
+            if num_valid_rows is not None:
+                in_step &= self._row_index[:num_rows, None] < num_valid_rows
+            # Below 2**31: tokens per request times rows per step.
+            key = topk_indices * self.max_rows + self._row_key[:num_rows, None]
+            key = torch.where(in_step, key, 0)
+            topk_set_hash = key.sum()
+            topk_order_hash = (key * self._column_weight).sum()
         blocks = torch.where(valid, rows // block_size, 0).clamp_(
             0, extent_of.numel() - 1
         )
@@ -457,6 +483,9 @@ class HiSparseSSDReadPlan:
                     valid.sum(),
                     torch.zeros_like(num_runs),
                     torch.zeros_like(num_runs),
+                    slot_hash,
+                    topk_set_hash,
+                    topk_order_hash,
                 )
             )
         )

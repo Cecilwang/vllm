@@ -973,7 +973,12 @@ class HiSparseRuntime:
             shared.swap_counts[shared_rows],
         )
 
-    def _plan_ssd_reads(self, shared_rows: slice) -> HiSparseSSDReadPlan | None:
+    def _plan_ssd_reads(
+        self,
+        shared_rows: slice,
+        topk_indices: torch.Tensor,
+        num_valid_rows: torch.Tensor,
+    ) -> HiSparseSSDReadPlan | None:
         """Move the group's SSD-resident swap rows into its SSD read plan."""
         group = self.index_group
         plan = group.ssd_plan
@@ -986,6 +991,8 @@ class HiSparseRuntime:
             shared.swap_device_physical_rows[shared_rows],
             shared.swap_counts[shared_rows],
             tier.extent_of,
+            topk_indices,
+            num_valid_rows,
         )
         plan.planned_rows = shared_rows
         if self.backend.is_current_stream_capturing():
@@ -1039,7 +1046,9 @@ class HiSparseRuntime:
             runtimes = [self]
             if device_handle.prefetch_decode_group:
                 runtimes.extend(group.followers)
-            ssd_plan = self._plan_ssd_reads(shared_rows)
+            ssd_plan = self._plan_ssd_reads(
+                shared_rows, logical_topk_indices, num_valid_rows
+            )
             if ssd_plan is not None:
                 # Every staged layer's reads go out before any host copy, so
                 # later layers' reads overlap earlier layers' copies.
