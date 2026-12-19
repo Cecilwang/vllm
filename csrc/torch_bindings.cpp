@@ -1187,6 +1187,42 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                        Tensor miss_hot_indices,"
       "                        Tensor miss_counts) -> ()");
 
+  // Sharded prefill staging across TP ranks.
+  ops.def(
+      "hisparse_shard_push(Tensor host_cache,"
+      "                    Tensor! staged,"
+      "                    Tensor row_ids,"
+      "                    Tensor dst_rows,"
+      "                    Tensor miss_mask,"
+      "                    Tensor host_slots,"
+      "                    Tensor peer_landing,"
+      "                    Tensor peer_pads,"
+      "                    int rank,"
+      "                    int world,"
+      "                    int owner_block_size,"
+      "                    int landing_rows,"
+      "                    Tensor(a!) state,"
+      "                    int timeout_ns) -> ()");
+
+  ops.def(
+      "hisparse_shard_wait_copy(Tensor host_cache,"
+      "                         Tensor landing,"
+      "                         Tensor! staged,"
+      "                         Tensor? device_cache,"
+      "                         Tensor? device_rows,"
+      "                         Tensor row_ids,"
+      "                         Tensor dst_rows,"
+      "                         Tensor miss_mask,"
+      "                         Tensor host_slots,"
+      "                         Tensor(a!) pads,"
+      "                         Tensor peers,"
+      "                         int rank,"
+      "                         int world,"
+      "                         int owner_block_size,"
+      "                         int landing_rows,"
+      "                         Tensor(b!) state,"
+      "                         int timeout_ns) -> ()");
+
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(
       "concat_and_cache_mla_rope_fused("
@@ -1301,6 +1337,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
            TORCH_BOX(&hisparse_invalidate_written_slots));
   ops.impl("hisparse_gather_plan", TORCH_BOX(&hisparse_gather_plan));
   ops.impl("hisparse_gather_compact", TORCH_BOX(&hisparse_gather_compact));
+  ops.impl("hisparse_shard_push", TORCH_BOX(&hisparse_shard_push));
+  ops.impl("hisparse_shard_wait_copy", TORCH_BOX(&hisparse_shard_wait_copy));
   ops.impl("concat_and_cache_mla_rope_fused",
            TORCH_BOX(&concat_and_cache_mla_rope_fused));
   ops.impl("convert_fp8", TORCH_BOX(&convert_fp8));

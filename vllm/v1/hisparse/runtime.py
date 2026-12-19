@@ -26,6 +26,7 @@ from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d, new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.sharded_staging import get_sharded_staging
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -878,6 +879,7 @@ class HiSparseRuntime:
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
         self.device_group_index = -1
+        self.host_tp_replicated = False
         self._swap_step.clear()
         self._swap_staged.clear()
         self._layer_ready_events.clear()
@@ -966,7 +968,9 @@ class HiSparseRuntime:
         kv_cache: torch.Tensor,
         *,
         registered_host_pool: torch.Tensor | None = None,
+        tp_replicated: bool = False,
     ) -> None:
+        """Bind the host rows. `tp_replicated`: every TP rank holds the same rows."""
         if kv_cache.dtype != self.kv_dtype or kv_cache.shape[-1] != self.row_width:
             raise ValueError(
                 "HiSparse runtime bound to a KV cache with mismatched "
@@ -994,6 +998,7 @@ class HiSparseRuntime:
         self.registered_host_pool = (
             registered_host_pool if registered_host_pool is not None else kv_cache
         )
+        self.host_tp_replicated = tp_replicated
         self.cache_ops = self.backend.create_cache_ops(self)
 
     def gather_prefill_cache(
@@ -1017,6 +1022,16 @@ class HiSparseRuntime:
             dtype=kv_cache.dtype,
             device=plan.block_table.device,
         )[:num_blocks]
+        sharded = get_sharded_staging(staged) if self.host_tp_replicated else None
+        if sharded is not None:
+            sharded.stage(
+                self.cache_ops,
+                kv_cache.view(-1, row_width),
+                staged,
+                plan,
+                device_cache,
+            )
+            return staged
         if plan.device_rows is not None and device_cache is not None:
             self.backend.gather_device_rows(
                 device_cache, staged.view(-1, row_width), plan.device_rows

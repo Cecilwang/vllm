@@ -406,7 +406,8 @@ def bind_hisparse_kv_caches(
             assert host_cache.untyped_storage().data_ptr() == (
                 host_pool.registered.untyped_storage().data_ptr()
             )
-            if not isinstance(host_specs[layer_name], MLAAttentionSpec):
+            is_mla = isinstance(host_specs[layer_name], MLAAttentionSpec)
+            if not is_mla:
                 token_rows = host_cache.transpose(1, 2)
                 try:
                     host_cache = token_rows.view(*token_rows.shape[:2], -1)
@@ -421,6 +422,8 @@ def bind_hisparse_kv_caches(
                 handle.runtime.bind_host_cache(
                     host_cache,
                     registered_host_pool=host_pool.registered,
+                    # Sparse GQA splits its KV heads across the TP ranks.
+                    tp_replicated=is_mla,
                 )
             cache_handles.extend((cache_handle, *readers))
             # The hot slab is raw storage owned by the runtime, not a layer
