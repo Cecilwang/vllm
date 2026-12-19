@@ -382,8 +382,9 @@ def test_hisparse_residual_sp_keeps_outputs(
     backend,
     kv_cache_dtype,
 ):
-    """Residual SP under HiSparse (VLLM_HISPARSE_RESIDUAL_SP=1, AIA-4786) keeps
-    TP generation across the SP threshold.
+    """Residual SP under HiSparse (AIA-4786) keeps TP generation across the SP
+    threshold. VLLM_HISPARSE_RESIDUAL_SP is 1 by default; the test sets it so
+    that it does not depend on the default.
 
     It prints how many layer-0 prefill gathers read pages that were only on
     host. A prefill reads host pages only after their GPU copies are evicted,
