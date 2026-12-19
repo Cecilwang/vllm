@@ -949,8 +949,10 @@ __global__ void hisparse_gather_compact_kernel(
 // same staging plan, and the host pool holds the same rows for every rank. The
 // owner of a host row, (host row / owner_block_size) % world, reads it once
 // from host memory and stores it into its own staging buffer and into the
-// landing buffer of every peer, at the same staged row. Staged rows at or past
-// landing_rows have no landing slot: every rank reads those itself.
+// landing buffer of every peer, at the row's host slot: its index among the
+// plan's host rows (host_slots is the inclusive prefix sum of miss_mask, the
+// same on every rank). Host rows whose slot is at or past landing_rows have no
+// landing slot: every rank reads those itself.
 //
 // state (per rank, uint64): [0] push blocks done, [1] plan fingerprint
 // accumulator, [2] this rank's fingerprint | 1, [3] wait generation,
@@ -1039,6 +1041,7 @@ __global__ __launch_bounds__(1024) void hisparse_shard_push_kernel(
     const char* __restrict__ host_cache, char* __restrict__ staged,
     const int32_t* __restrict__ row_ids, const int32_t* __restrict__ dst_rows,
     const int32_t* __restrict__ miss_mask,
+    const int32_t* __restrict__ host_slots,
     const int64_t* __restrict__ peer_landing,
     const int64_t* __restrict__ peer_pads, const int32_t num_peers,
     const int32_t rank, const int32_t world, const int32_t owner_block_size,
@@ -1059,7 +1062,8 @@ __global__ __launch_bounds__(1024) void hisparse_shard_push_kernel(
     if (g < 0 || d < 0 || d >= staged_rows) continue;
     fingerprint ^= shard_mix(col, g, d);
     char* dst = staged + static_cast<int64_t>(d) * row_bytes;
-    if (d >= landing_rows) {
+    const int64_t slot = static_cast<int64_t>(host_slots[col]) - 1;
+    if (slot < 0 || slot >= landing_rows) {
       ++overflow;
       shard_load_row(lane_id, host_cache, g, host_rows, dst, row_bytes);
       continue;
@@ -1067,8 +1071,7 @@ __global__ __launch_bounds__(1024) void hisparse_shard_push_kernel(
     if ((g / owner_block_size) % world != rank) continue;
     ++owned;
     for (int p = 0; p < num_peers; ++p) {
-      peer_dst[p] = reinterpret_cast<char*>(peer_landing[p]) +
-                    static_cast<int64_t>(d) * row_bytes;
+      peer_dst[p] = reinterpret_cast<char*>(peer_landing[p]) + slot * row_bytes;
     }
     if (g < host_rows) {
       copy_row_warp_push(lane_id,
@@ -1119,6 +1122,7 @@ __global__ __launch_bounds__(1024) void hisparse_shard_wait_copy_kernel(
     const int64_t* __restrict__ device_rows,
     const int32_t* __restrict__ row_ids, const int32_t* __restrict__ dst_rows,
     const int32_t* __restrict__ miss_mask,
+    const int32_t* __restrict__ host_slots,
     unsigned long long* __restrict__ pads, const int32_t* __restrict__ peers,
     const int32_t num_peers, const int32_t rank, const int32_t world,
     const int32_t owner_block_size, const int64_t landing_rows,
@@ -1188,13 +1192,15 @@ __global__ __launch_bounds__(1024) void hisparse_shard_wait_copy_kernel(
     if (miss_mask[col] == 0) continue;
     const int32_t g = row_ids[col];
     const int32_t d = dst_rows[col];
-    if (g < 0 || d < 0 || d >= staged_rows || d >= landing_rows) continue;
+    const int64_t slot = static_cast<int64_t>(host_slots[col]) - 1;
+    if (g < 0 || d < 0 || d >= staged_rows || slot < 0 || slot >= landing_rows) {
+      continue;
+    }
     if ((g / owner_block_size) % world == rank) continue;
     char* dst = staged + static_cast<int64_t>(d) * row_bytes;
     if (from_landing) {
       ++landed;
-      copy_row_warp(lane_id, landing + static_cast<int64_t>(d) * row_bytes,
-                    dst, row_bytes);
+      copy_row_warp(lane_id, landing + slot * row_bytes, dst, row_bytes);
     } else {
       ++fallback;
       shard_load_row(lane_id, host_cache, g, host_rows, dst, row_bytes);
@@ -1779,12 +1785,14 @@ struct ShardPlanArgs {
   const int32_t* row_ids;
   const int32_t* dst_rows;
   const int32_t* miss_mask;
+  const int32_t* host_slots;
   int32_t num_cols;
 };
 
 ShardPlanArgs check_shard_plan(torch::stable::Tensor const& row_ids,
                                torch::stable::Tensor const& dst_rows,
-                               torch::stable::Tensor const& miss_mask) {
+                               torch::stable::Tensor const& miss_mask,
+                               torch::stable::Tensor const& host_slots) {
   STD_TORCH_CHECK(row_ids.is_cuda() && dst_rows.is_cuda() && miss_mask.is_cuda(),
                   "plan tensors must be on CUDA");
   STD_TORCH_CHECK(
@@ -1797,8 +1805,14 @@ ShardPlanArgs check_shard_plan(torch::stable::Tensor const& row_ids,
                       row_ids.numel() == dst_rows.numel() &&
                       row_ids.numel() == miss_mask.numel(),
                   "plan tensors must be contiguous with one entry per column");
+  STD_TORCH_CHECK(host_slots.is_cuda() && host_slots.is_contiguous() &&
+                      host_slots.scalar_type() ==
+                          torch::headeronly::ScalarType::Int &&
+                      host_slots.numel() == row_ids.numel(),
+                  "host_slots must be int32 CUDA with one entry per column");
   return {row_ids.const_data_ptr<int32_t>(), dst_rows.const_data_ptr<int32_t>(),
           miss_mask.const_data_ptr<int32_t>(),
+          host_slots.const_data_ptr<int32_t>(),
           static_cast<int32_t>(row_ids.numel())};
 }
 
@@ -1817,6 +1831,7 @@ void hisparse_shard_push(torch::stable::Tensor const& host_cache,
                          torch::stable::Tensor const& row_ids,
                          torch::stable::Tensor const& dst_rows,
                          torch::stable::Tensor const& miss_mask,
+                         torch::stable::Tensor const& host_slots,
                          torch::stable::Tensor const& peer_landing,
                          torch::stable::Tensor const& peer_pads, int64_t rank,
                          int64_t world, int64_t owner_block_size,
@@ -1832,7 +1847,8 @@ void hisparse_shard_push(torch::stable::Tensor const& host_cache,
   const int64_t row_bytes = staged.size(-1) * staged.element_size();
   STD_TORCH_CHECK(row_bytes % 16 == 0, "KV rows must be 16-byte aligned");
   const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
-  const ShardPlanArgs plan = check_shard_plan(row_ids, dst_rows, miss_mask);
+  const ShardPlanArgs plan =
+      check_shard_plan(row_ids, dst_rows, miss_mask, host_slots);
   const int64_t num_peers = peer_landing.numel();
   STD_TORCH_CHECK(world >= 1 && rank >= 0 && rank < world &&
                       num_peers == world - 1 && num_peers <= kShardMaxPeers &&
@@ -1854,7 +1870,8 @@ void hisparse_shard_push(torch::stable::Tensor const& host_cache,
   const cudaStream_t stream = get_current_cuda_stream();
   hisparse_shard_push_kernel<<<blocks, kBlockSize, 0, stream>>>(
       host_ptr, static_cast<char*>(staged.mutable_data_ptr()), plan.row_ids,
-      plan.dst_rows, plan.miss_mask, peer_landing.const_data_ptr<int64_t>(),
+      plan.dst_rows, plan.miss_mask, plan.host_slots,
+      peer_landing.const_data_ptr<int64_t>(),
       peer_pads.const_data_ptr<int64_t>(), static_cast<int32_t>(num_peers),
       static_cast<int32_t>(rank), static_cast<int32_t>(world),
       static_cast<int32_t>(owner_block_size), landing_rows, host_rows,
@@ -1871,7 +1888,8 @@ void hisparse_shard_wait_copy(
     std::optional<torch::stable::Tensor> const& device_cache,
     std::optional<torch::stable::Tensor> const& device_rows,
     torch::stable::Tensor const& row_ids, torch::stable::Tensor const& dst_rows,
-    torch::stable::Tensor const& miss_mask, torch::stable::Tensor& pads,
+    torch::stable::Tensor const& miss_mask,
+    torch::stable::Tensor const& host_slots, torch::stable::Tensor& pads,
     torch::stable::Tensor const& peers, int64_t rank, int64_t world,
     int64_t owner_block_size, int64_t landing_rows,
     torch::stable::Tensor& state, torch::stable::Tensor& stats,
@@ -1890,7 +1908,8 @@ void hisparse_shard_wait_copy(
                       landing_rows * row_bytes,
                   "landing is smaller than landing_rows rows");
   const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
-  const ShardPlanArgs plan = check_shard_plan(row_ids, dst_rows, miss_mask);
+  const ShardPlanArgs plan =
+      check_shard_plan(row_ids, dst_rows, miss_mask, host_slots);
   STD_TORCH_CHECK(peers.is_cuda() && peers.is_contiguous() &&
                       peers.scalar_type() == torch::headeronly::ScalarType::Int &&
                       peers.numel() == world - 1 && world - 1 <= kShardMaxPeers,
@@ -1929,6 +1948,7 @@ void hisparse_shard_wait_copy(
       host_ptr, static_cast<const char*>(landing.const_data_ptr()),
       static_cast<char*>(staged.mutable_data_ptr()), device_ptr,
       device_rows_ptr, plan.row_ids, plan.dst_rows, plan.miss_mask,
+      plan.host_slots,
       reinterpret_cast<unsigned long long*>(pads.mutable_data_ptr<int64_t>()),
       peers.const_data_ptr<int32_t>(), static_cast<int32_t>(world - 1),
       static_cast<int32_t>(rank), static_cast<int32_t>(world),

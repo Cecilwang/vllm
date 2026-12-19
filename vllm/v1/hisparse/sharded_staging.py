@@ -9,8 +9,11 @@ read from host memory by one TP rank instead of by every rank:
   can read the same host rows (MLA KV is replicated across TP ranks).
 - The owner of a host row, ``(host row // block_size) % tp_size`` (its host
   block id modulo the TP size), copies it into its own staging buffer and into
-  the landing buffer of every peer, at the same staged row. The landing
-  buffers are symmetric memory; the stores go over NVLink.
+  the landing buffer of every peer, at the row's host slot: its index among
+  the plan's host rows (a prefix sum of the plan's host-row mask, the same on
+  every rank). So the landing buffer holds host rows only; device rows use no
+  landing space. The landing buffers are symmetric memory; the stores go over
+  NVLink. Host rows past the landing capacity are read by every rank.
 - The owner then signals the peers with its plan fingerprint. Each rank copies
   its device rows, waits for every peer, and copies the other ranks' rows from
   its landing buffer. If a fingerprint differs or a peer does not signal in
@@ -24,6 +27,7 @@ and compares the bytes of every staged row (slow: it synchronizes).
 
 from __future__ import annotations
 
+import weakref
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -62,6 +66,12 @@ def owner_of_host_rows(
     return torch.div(row_ids, block_size, rounding_mode="floor").remainder(world)
 
 
+def host_slots_of(miss_mask: torch.Tensor) -> torch.Tensor:
+    """Inclusive prefix sum of the host-row mask: a host row's landing slot is
+    its value minus one. The kernels read it; every rank computes the same."""
+    return torch.cumsum(miss_mask.reshape(-1), 0, dtype=torch.int32)
+
+
 def reference_sharded_stage(
     host_rows: torch.Tensor,
     plan_row_ids: torch.Tensor,
@@ -85,6 +95,7 @@ def reference_sharded_stage(
     dst = plan_dst_rows.reshape(-1).long()
     mask = plan_miss_mask.reshape(-1) != 0
     owners = owner_of_host_rows(row_ids, block_size, world)
+    slots = host_slots_of(plan_miss_mask.reshape(-1).int()).long() - 1
     landing = [
         torch.zeros(landing_rows, row_width, dtype=host_rows.dtype)
         for _ in range(world)
@@ -99,22 +110,26 @@ def reference_sharded_stage(
         staged.append(out)
     for col in torch.nonzero(mask).flatten().tolist():
         g, d, owner = int(row_ids[col]), int(dst[col]), int(owners[col])
+        slot = int(slots[col])
         if g < 0 or d < 0 or d >= staged_rows:
             continue
-        if d >= landing_rows:
+        if slot >= landing_rows:
             for rank in range(world):
                 staged[rank][d] = host_rows[g]
             continue
         staged[owner][d] = host_rows[g]
         for rank in range(world):
             if rank != owner:
-                landing[rank][d] = host_rows[g]
+                landing[rank][slot] = host_rows[g]
     for rank in range(world):
         for col in torch.nonzero(mask).flatten().tolist():
             g, d, owner = int(row_ids[col]), int(dst[col]), int(owners[col])
-            if g < 0 or d < 0 or d >= staged_rows or d >= landing_rows or owner == rank:
+            slot = int(slots[col])
+            if g < 0 or d < 0 or d >= staged_rows or slot >= landing_rows:
                 continue
-            staged[rank][d] = landing[rank][d]
+            if owner == rank:
+                continue
+            staged[rank][d] = landing[rank][slot]
     return staged
 
 
@@ -149,6 +164,9 @@ class ShardedStaging:
         self._check = envs.VLLM_HISPARSE_SHARDED_STAGING == "check"
         self._check_calls = 0
         self._check_bad_calls = 0
+        # The host slots of the current plan, per host-row mask.
+        self._slots_plan: weakref.ref | None = None
+        self._slots: dict[int, torch.Tensor] = {}
         logger.info(
             "HiSparse sharded staging: TP rank %d of %d, landing %.1f MiB "
             "(%d rows of %d B), check=%s.",
@@ -162,6 +180,18 @@ class ShardedStaging:
 
     def landing_rows(self, row_bytes: int) -> int:
         return self.landing_bytes // row_bytes
+
+    def host_slots(self, plan: HiSparsePrefillStagingPlan) -> torch.Tensor:
+        """The plan's host slots, computed once per plan and host-row mask (one
+        per device group per step)."""
+        if self._slots_plan is None or self._slots_plan() is not plan:
+            self._slots_plan = weakref.ref(plan)
+            self._slots = {}
+        key = plan.miss_mask.data_ptr()
+        slots = self._slots.get(key)
+        if slots is None:
+            slots = self._slots[key] = host_slots_of(plan.miss_mask)
+        return slots
 
     def stage(
         self,
@@ -180,12 +210,14 @@ class ShardedStaging:
         row_ids = plan.row_ids.reshape(-1)
         dst_rows = plan.dst_rows.reshape(-1)
         miss_mask = plan.miss_mask.reshape(-1)
+        host_slots = self.host_slots(plan)
         cache_ops.hisparse_shard_push(
             host_cache,
             staged,
             row_ids,
             dst_rows,
             miss_mask,
+            host_slots,
             self.peer_landing,
             self.peer_pads,
             self.rank,
@@ -205,6 +237,7 @@ class ShardedStaging:
             row_ids,
             dst_rows,
             miss_mask,
+            host_slots,
             self.pads,
             self.peers,
             self.rank,

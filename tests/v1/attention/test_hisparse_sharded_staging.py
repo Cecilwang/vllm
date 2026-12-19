@@ -10,6 +10,7 @@ import torch
 from vllm.v1.hisparse import sharded_staging
 from vllm.v1.hisparse.sharded_staging import (
     STAT_NAMES,
+    host_slots_of,
     owner_of_host_rows,
     reference_sharded_stage,
 )
@@ -91,6 +92,43 @@ def test_reference_protocol_splits_host_rows_by_owner():
     # Every host row has exactly one owner, and every rank owns some.
     assert int(counts.sum()) == int(miss_mask.sum())
     assert bool((counts > 0).all())
+
+
+def test_host_slots_number_the_host_rows_in_plan_order():
+    mask = torch.tensor([[0, 1, 1, 0, 1, 0, 0, 1]], dtype=torch.int32)
+    slots = host_slots_of(mask)
+    assert slots.dtype == torch.int32
+    host = mask.reshape(-1) != 0
+    assert (slots[host] - 1).tolist() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_reference_landing_holds_only_host_rows(world):
+    """A landing buffer with room for the host rows only (fewer than the staged
+    rows) sends every host row through landing: no overflow."""
+    num_blocks, host_blocks, width = 32, 300, 5
+    host = torch.randn(host_blocks * BLOCK, width)
+    device_source = torch.randn(4 * num_blocks * BLOCK, width)
+    row_ids, dst_rows, miss_mask, device_rows = _plan(num_blocks, host_blocks, 0.5, 7)
+    num_host = int(miss_mask.sum())
+    assert num_host < row_ids.shape[1]
+    expected = _unsharded(
+        host, row_ids, dst_rows, miss_mask, device_source, device_rows
+    )
+    got = reference_sharded_stage(
+        host,
+        row_ids,
+        dst_rows,
+        miss_mask,
+        device_source,
+        device_rows,
+        world,
+        BLOCK,
+        num_host,
+        row_ids.shape[1],
+    )
+    for rank in range(world):
+        assert torch.equal(got[rank], expected), rank
 
 
 def test_sharded_staging_is_off_by_default(monkeypatch):
@@ -241,6 +279,7 @@ def _run_group(ops, group, host, plans, device_sources, staged, timeout_ns, skip
                 row_ids.reshape(-1),
                 dst_rows.reshape(-1),
                 miss_mask.reshape(-1),
+                host_slots_of(miss_mask),
                 group.peer_landing[d],
                 group.peer_pads[d],
                 r,
@@ -265,6 +304,7 @@ def _run_group(ops, group, host, plans, device_sources, staged, timeout_ns, skip
                 row_ids.reshape(-1),
                 dst_rows.reshape(-1),
                 miss_mask.reshape(-1),
+                host_slots_of(miss_mask),
                 group.pads[d],
                 group.peers[d],
                 r,
@@ -345,6 +385,20 @@ def test_kernels_match_unsharded_staging(world, landing_fraction):
         ), stats
         assert stats["fallback_rows"] == 0, stats
         assert group.pads[d].tolist() == [0] * world
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_kernels_land_every_host_row_when_landing_fits_the_host_rows(world):
+    ops, devices, host, plans, sources, staged, group, expected = _setup(world)
+    num_host = int(plans[devices[0]][2].sum())
+    group.landing_rows = num_host  # fewer than the staged rows
+    _run_group(ops, group, host, plans, sources, staged, 10**10)
+    for d in devices:
+        got = staged[d].view(torch.int16).view(-1, staged[d].shape[-1]).cpu()
+        assert torch.equal(got, expected), d
+        stats = dict(zip(STAT_NAMES, group.stats[d].tolist()))
+        assert stats["overflow_rows"] == 0 and stats["fallback_rows"] == 0, stats
+        assert stats["owned_rows"] + stats["landing_rows"] == num_host, stats
 
 
 def test_kernels_fall_back_to_host_on_a_plan_mismatch():
