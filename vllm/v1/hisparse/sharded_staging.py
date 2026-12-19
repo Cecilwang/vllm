@@ -22,11 +22,16 @@ read from host memory by one TP rank instead of by every rank:
 The two kernels replace the device-row ``index_select`` and
 ``hisparse_gather_plan`` of the unsharded path, so a layer still launches two
 kernels. ``VLLM_HISPARSE_SHARDED_STAGING=check`` also stages without sharding
-and compares the bytes of every staged row (slow: it synchronizes).
+and compares the bytes of every staged row (slow: it synchronizes). With
+``VLLM_HISPARSE_SHARDED_STAGING=1``, the same check runs while the file named by
+``VLLM_HISPARSE_SHARDED_STAGING_CHECK_FILE`` exists. The check is local to each
+rank, so ranks may switch it at different times.
 """
 
 from __future__ import annotations
 
+import os
+import time
 import weakref
 from typing import TYPE_CHECKING, Any
 
@@ -53,7 +58,8 @@ STAT_NAMES = (
 )
 _MAX_WORLD = 8
 _TIMEOUT_NS = 60_000_000_000
-_LOG_EVERY_CALLS = 2000
+_LOG_EVERY_CALLS = 1000
+_CHECK_FILE_POLL_S = 0.5
 
 
 def owner_of_host_rows(
@@ -161,7 +167,10 @@ class ShardedStaging:
         self.stats = torch.zeros(8, dtype=torch.int64, device=self.device)
         self._stats_host = torch.zeros(8, dtype=torch.int64, pin_memory=True)
         self._calls = 0
-        self._check = envs.VLLM_HISPARSE_SHARDED_STAGING == "check"
+        self._check_always = envs.VLLM_HISPARSE_SHARDED_STAGING == "check"
+        self._check_file = envs.VLLM_HISPARSE_SHARDED_STAGING_CHECK_FILE
+        self._check = self._check_always
+        self._check_polled = 0.0
         self._check_calls = 0
         self._check_bad_calls = 0
         # The host slots of the current plan, per host-row mask.
@@ -169,13 +178,14 @@ class ShardedStaging:
         self._slots: dict[int, torch.Tensor] = {}
         logger.info(
             "HiSparse sharded staging: TP rank %d of %d, landing %.1f MiB "
-            "(%d rows of %d B), check=%s.",
+            "(%d rows of %d B), check=%s, check file=%r.",
             self.rank,
             self.world,
             self.landing_bytes / 2**20,
             landing_rows,
             row_bytes,
-            self._check,
+            self._check_always,
+            self._check_file,
         )
 
     def landing_rows(self, row_bytes: int) -> int:
@@ -192,6 +202,15 @@ class ShardedStaging:
         if slots is None:
             slots = self._slots[key] = host_slots_of(plan.miss_mask)
         return slots
+
+    def _checking(self) -> bool:
+        if self._check_always or not self._check_file:
+            return self._check_always
+        now = time.monotonic()
+        if now - self._check_polled > _CHECK_FILE_POLL_S:
+            self._check_polled = now
+            self._check = os.path.exists(self._check_file)
+        return self._check
 
     def stage(
         self,
@@ -249,7 +268,7 @@ class ShardedStaging:
             _TIMEOUT_NS,
         )
         self._calls += 1
-        if self._check:
+        if self._checking():
             self._compare(cache_ops, backend, host_cache, staged, plan, device_cache)
         if self._calls % _LOG_EVERY_CALLS == 1:
             self._log_stats()
@@ -298,10 +317,11 @@ class ShardedStaging:
         if self._check_calls % 200 == 1 or bad:
             logger.info(
                 "HiSparse sharded staging check: TP rank %d, %d calls checked, "
-                "%d with differing rows.",
+                "%d with differing rows; stats %s.",
                 self.rank,
                 self._check_calls,
                 self._check_bad_calls,
+                dict(zip(STAT_NAMES, self.stats.tolist())),
             )
 
     def _log_stats(self) -> None:

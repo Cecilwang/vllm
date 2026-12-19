@@ -237,6 +237,7 @@ if TYPE_CHECKING:
     VLLM_HISPARSE_RESIDUAL_SP: bool = True
     VLLM_HISPARSE_SHARDED_STAGING: str = "0"
     VLLM_HISPARSE_SHARDED_STAGING_ROWS: int = 262144
+    VLLM_HISPARSE_SHARDED_STAGING_CHECK_FILE: str = ""
     VLLM_HISPARSE_TEST_NO_REVIVE: str = ""
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
@@ -1845,6 +1846,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HISPARSE_SHARDED_STAGING_ROWS": lambda: int(
         os.getenv("VLLM_HISPARSE_SHARDED_STAGING_ROWS", "262144")
     ),
+    # Experiment only (AIA-4490): with VLLM_HISPARSE_SHARDED_STAGING=1, the
+    # check of "check" runs while this file exists. Empty: never.
+    "VLLM_HISPARSE_SHARDED_STAGING_CHECK_FILE": lambda: os.getenv(
+        "VLLM_HISPARSE_SHARDED_STAGING_CHECK_FILE", ""
+    ),
     # Experiment only (AIA-4490, not for upstream): a flag file. While it
     # exists, a HiSparse host prefix hit does not revive the GPU copies of its
     # pages, so they are read from host (as after an eviction). For prefill
@@ -2659,6 +2665,7 @@ def compile_factors() -> dict[str, object]:
         # Sharded HiSparse prefill staging: run-time custom ops only.
         "VLLM_HISPARSE_SHARDED_STAGING",
         "VLLM_HISPARSE_SHARDED_STAGING_ROWS",
+        "VLLM_HISPARSE_SHARDED_STAGING_CHECK_FILE",
         "VLLM_HISPARSE_TEST_NO_REVIVE",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
