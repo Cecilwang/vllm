@@ -834,6 +834,30 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
                              torch::stable::Tensor const& miss_hot_indices,
                              torch::stable::Tensor const& miss_counts);
 
+// Sharded prefill staging across TP ranks (experiment, AIA-4490).
+void hisparse_shard_push(torch::stable::Tensor const& host_cache,
+                         torch::stable::Tensor& staged,
+                         torch::stable::Tensor const& row_ids,
+                         torch::stable::Tensor const& dst_rows,
+                         torch::stable::Tensor const& miss_mask,
+                         torch::stable::Tensor const& peer_landing,
+                         torch::stable::Tensor const& peer_pads, int64_t rank,
+                         int64_t world, int64_t owner_block_size,
+                         int64_t landing_rows, torch::stable::Tensor& state,
+                         torch::stable::Tensor& stats, int64_t timeout_ns);
+
+void hisparse_shard_wait_copy(
+    torch::stable::Tensor const& host_cache,
+    torch::stable::Tensor const& landing, torch::stable::Tensor& staged,
+    std::optional<torch::stable::Tensor> const& device_cache,
+    std::optional<torch::stable::Tensor> const& device_rows,
+    torch::stable::Tensor const& row_ids, torch::stable::Tensor const& dst_rows,
+    torch::stable::Tensor const& miss_mask, torch::stable::Tensor& pads,
+    torch::stable::Tensor const& peers, int64_t rank, int64_t world,
+    int64_t owner_block_size, int64_t landing_rows,
+    torch::stable::Tensor& state, torch::stable::Tensor& stats,
+    int64_t timeout_ns);
+
 // NOTE: k_pe and kv_c order is flipped compared to concat_and_cache_mla
 void concat_and_cache_mla_rope_fused(
     torch::stable::Tensor& positions, torch::stable::Tensor& q_pe,
