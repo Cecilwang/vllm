@@ -332,6 +332,9 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         if layer_index == 0 or cached is None or cached[0] is not staged_topk:
             union = sharded.union.build(staged_topk, plan.row_ids.shape[1])
             cached = self.prefill_union = (staged_topk, union)
+            from vllm.v1.hisparse.union_load import log_union_build
+
+            log_union_build(sharded, union)
         if layer_index == self.num_layers - 1:
             self.prefill_union = None
         union = cached[1]

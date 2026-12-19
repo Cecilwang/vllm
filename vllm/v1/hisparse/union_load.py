@@ -211,3 +211,156 @@ def stage_union_rows(
         .view(kv_dtype)
         .view(blocks, plan.block_size, row_width)
     )
+
+
+# --------------------------------------------------------------------------
+# Debug only (AIA-4785): the check mode and the union counter log.
+
+_LOG_EVERY_BUILDS = 500
+
+
+class UnionCheck:
+    """VLLM_HISPARSE_UNION_LOAD=check: per layer, compare the union path with
+    full staging. The attention reads the same rows in the same top-k order in
+    both paths, so the rows, the remap and the attention output are compared
+    for equality; the output's largest absolute difference is also logged."""
+
+    def __init__(self, rank: int) -> None:
+        self.rank = rank
+        self.layers = 0
+        self.bad_rows = 0
+        self.bad_remap = 0
+        self.out_diff_layers = 0
+        self.out_max_abs = 0.0
+        self.union_rows = 0
+        self.staged_rows = 0
+
+    def check(
+        self,
+        impl: Any,
+        cache: Any,
+        host_cache: torch.Tensor,
+        plan: HiSparsePrefillStagingPlan,
+        union: PrefillUnion,
+        compact_cache: torch.Tensor,
+        staged_topk: torch.Tensor,
+        valid_counts: torch.Tensor,
+        q_prefill: Any,
+        prefill_out: torch.Tensor,
+        layer: Any,
+        block_size: int,
+    ) -> None:
+        from vllm.logger import init_logger
+
+        logger = init_logger(__name__)
+        runtime = cache.runtime
+        row_width = host_cache.shape[-1]
+        num_blocks = plan.row_ids.shape[1] // plan.block_size
+        ref = torch.empty(
+            (max(num_blocks, 4), plan.block_size, row_width),
+            dtype=host_cache.dtype,
+            device=compact_cache.device,
+        )[:num_blocks]
+        if plan.device_rows is not None and cache.view is not None:
+            runtime.backend.gather_device_rows(
+                cache.view.cache, ref.view(-1, row_width), plan.device_rows
+            )
+        runtime.cache_ops.hisparse_gather_plan(
+            host_cache.view(-1, row_width),
+            ref,
+            plan.row_ids,
+            plan.dst_rows,
+            plan.miss_mask,
+        )
+        rows = torch.nonzero(union.union_mask).flatten()
+        width16 = row_width * host_cache.element_size() // 2
+        got = compact_cache.view(-1, row_width)[union.union_slots[rows].long() - 1]
+        want = ref.view(-1, row_width)[rows]
+        bad_rows = int(
+            (
+                got.view(torch.int16).view(-1, width16)
+                != want.view(torch.int16).view(-1, width16)
+            )
+            .any(dim=1)
+            .sum()
+            .item()
+        )
+        bad_remap = int(
+            (remap_to_union_slots(staged_topk, union.union_slots) != union.compact_topk)
+            .sum()
+            .item()
+        )
+        ref_out, _ = impl._forward_mqa_kernel(
+            q_prefill,
+            ref,
+            staged_topk,
+            valid_counts,
+            layer=layer,
+            block_size=block_size,
+            is_decode=False,
+        )
+        diff = (prefill_out.float() - ref_out.float()).abs()
+        max_abs = float(diff.max().item()) if diff.numel() else 0.0
+        self.layers += 1
+        self.bad_rows += bad_rows
+        self.bad_remap += bad_remap
+        self.out_diff_layers += int(max_abs > 0)
+        self.out_max_abs = max(self.out_max_abs, max_abs)
+        self.union_rows += int(rows.numel())
+        self.staged_rows += union.num_staged
+        if bad_rows or bad_remap or self.layers % 200 == 1:
+            logger.info(
+                "HiSparse union check: TP rank %d, %d layers checked; rows that "
+                "differ %d, remap entries that differ %d, layers whose attention "
+                "output differs %d, largest abs difference %g; union rows %.1f%% "
+                "of staged rows.",
+                self.rank,
+                self.layers,
+                self.bad_rows,
+                self.bad_remap,
+                self.out_diff_layers,
+                self.out_max_abs,
+                100.0 * self.union_rows / max(self.staged_rows, 1),
+            )
+
+
+_check: UnionCheck | None = None
+_builds = 0
+_union_host = torch.zeros(1)
+
+
+def union_check_enabled() -> bool:
+    return envs.VLLM_HISPARSE_UNION_LOAD == "check"
+
+
+def union_checker(rank: int) -> UnionCheck:
+    global _check
+    if _check is None:
+        _check = UnionCheck(rank)
+    return _check
+
+
+def log_union_build(sharded: ShardedStaging, union: PrefillUnion) -> None:
+    """Every _LOG_EVERY_BUILDS builds: the union counters and the union share
+    of a recent build (copied without a sync, so one interval late)."""
+    global _builds, _union_host
+    from vllm.logger import init_logger
+
+    _builds += 1
+    if _builds % _LOG_EVERY_BUILDS != 1:
+        return
+    if _union_host.device.type != "cpu" or not _union_host.is_pinned():
+        _union_host = torch.zeros(10, dtype=torch.int64, pin_memory=True)
+    previous = _union_host.tolist()
+    _union_host[:8].copy_(sharded.union_stats, non_blocking=True)
+    _union_host[8:9].copy_(union.union_slots[-1:].to(torch.int64), non_blocking=True)
+    _union_host[9] = union.num_staged
+    init_logger(__name__).info(
+        "HiSparse union stats: TP rank %d, %d builds so far; snapshot of an "
+        "earlier build: %s; union rows %d of %d staged rows.",
+        sharded.rank,
+        _builds,
+        dict(zip(UNION_STAT_NAMES, previous[:7])),
+        previous[8],
+        previous[9],
+    )

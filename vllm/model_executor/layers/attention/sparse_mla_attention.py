@@ -1212,6 +1212,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             ),
         )
         if sharded is not None:
+            staged_topk = physical_topk
             prefill_cache, union = index_group.stage_prefill_union(
                 layer_index, kv_c_and_k_pe_cache, attn_metadata, physical_topk, sharded
             )
@@ -1230,6 +1231,24 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             block_size=block_size,
             is_decode=False,
         )
+        if sharded is not None:
+            from vllm.v1.hisparse.union_load import union_check_enabled, union_checker
+
+            if union_check_enabled():
+                union_checker(sharded.rank).check(
+                    self,
+                    index_group.cache(layer_index),
+                    kv_c_and_k_pe_cache,
+                    attn_metadata.prefill.host_staging_plan,
+                    union,
+                    prefill_cache,
+                    staged_topk,
+                    valid_counts,
+                    q_prefill,
+                    prefill_out,
+                    layer,
+                    block_size,
+                )
         if decode_out is None:
             return prefill_out, prefill_lse
         out = torch.cat((decode_out, prefill_out))
