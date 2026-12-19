@@ -155,6 +155,8 @@ _GATHER_OPS = ("hisparse_gather_plan", "hisparse_gather_compact")
 # Experiment only (AIA-4490): the sharded staging ops, from the library when it
 # has them (a library without them leaves sharded staging off).
 SHARD_OPS = ("hisparse_shard_push", "hisparse_shard_wait_copy")
+# Experiment only (AIA-4785): the union-only staging ops.
+UNION_OPS = ("hisparse_union_push", "hisparse_union_wait_copy")
 
 
 class _GatherOpsOverride:
@@ -165,7 +167,7 @@ class _GatherOpsOverride:
         self._gather_ops = gather_ops
 
     def __getattr__(self, name: str) -> Any:
-        if name in _GATHER_OPS or name in SHARD_OPS:
+        if name in _GATHER_OPS or name in SHARD_OPS or name in UNION_OPS:
             return getattr(self._gather_ops, name)
         return getattr(torch.ops._C_cache_ops, name)
 

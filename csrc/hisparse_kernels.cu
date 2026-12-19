@@ -1217,6 +1217,181 @@ __global__ __launch_bounds__(1024) void hisparse_shard_wait_copy_kernel(
     atomicAdd(&state[kShardGen], 1ull);
   }
 }
+
+// Union-only prefill staging (experiment, AIA-4785). Only the staged rows in
+// the step's top-k union are copied: union_mask (the same on every rank after
+// the ranks combine their masks) and union_slots (its inclusive prefix sum;
+// a union row's slot is its value minus one). The compact buffer is symmetric
+// memory and is the attention's KV source: the owner of a union host row
+// writes it into every rank's compact buffer at its slot, and each rank copies
+// its union device rows after the peers have signalled. state and the pads
+// are shared with the sharded staging kernels; ustats: [0] calls, [1] owned
+// union host rows, [2] union device rows, [4] rows read from the host after a
+// plan mismatch or a timeout, [5] plan mismatches, [6] timeouts.
+constexpr int kUnionStatDevice = 2;
+
+// Kernel A of the union path: the owner's union host rows -> every rank's
+// compact buffer; then the last block publishes this rank's union-plan
+// fingerprint and signals the peers.
+__global__ __launch_bounds__(1024) void hisparse_union_push_kernel(
+    const char* __restrict__ host_cache, char* __restrict__ compact,
+    const int32_t* __restrict__ row_ids, const int32_t* __restrict__ miss_mask,
+    const uint8_t* __restrict__ union_mask,
+    const int32_t* __restrict__ union_slots,
+    const int64_t* __restrict__ peer_compact,
+    const int64_t* __restrict__ peer_pads, const int32_t num_peers,
+    const int32_t rank, const int32_t world, const int32_t owner_block_size,
+    const int64_t compact_rows, const int64_t host_rows,
+    const int64_t row_bytes, const int32_t num_cols,
+    unsigned long long* __restrict__ state,
+    unsigned long long* __restrict__ ustats, const uint64_t timeout_ns) {
+  const int num_warps = blockDim.x / kWarpSize;
+  const int warp_id = threadIdx.x / kWarpSize;
+  const int lane_id = threadIdx.x % kWarpSize;
+  unsigned long long fingerprint = 0, owned = 0;
+  char* peer_dst[kShardMaxPeers];
+  for (int col = blockIdx.x * num_warps + warp_id; col < num_cols;
+       col += gridDim.x * num_warps) {
+    if (union_mask[col] == 0 || miss_mask[col] == 0) continue;
+    const int32_t g = row_ids[col];
+    const int64_t slot = static_cast<int64_t>(union_slots[col]) - 1;
+    if (g < 0 || slot < 0 || slot >= compact_rows) continue;
+    fingerprint ^= shard_mix(col, g, slot);
+    if ((g / owner_block_size) % world != rank) continue;
+    ++owned;
+    char* dst = compact + slot * row_bytes;
+    for (int p = 0; p < num_peers; ++p) {
+      peer_dst[p] = reinterpret_cast<char*>(peer_compact[p]) + slot * row_bytes;
+    }
+    if (g < host_rows) {
+      copy_row_warp_push(lane_id,
+                         host_cache + static_cast<int64_t>(g) * row_bytes, dst,
+                         peer_dst, num_peers, row_bytes);
+    } else {
+      zero_row_warp(lane_id, dst, row_bytes);
+      for (int p = 0; p < num_peers; ++p) {
+        zero_row_warp(lane_id, peer_dst[p], row_bytes);
+      }
+    }
+  }
+  if (lane_id == 0 && (fingerprint | owned) != 0) {
+    atomicXor(&state[kShardFp], fingerprint);
+    atomicAdd(&ustats[kStatOwned], owned);
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const unsigned long long total = gridDim.x;
+  if (atomicAdd(&state[kShardDone], 1ull) != total - 1) return;
+  state[kShardDone] = 0ull;
+  const unsigned long long mine = atomicExch(&state[kShardFp], 0ull) | 1ull;
+  state[kShardMine] = mine;
+  atomicAdd(&ustats[kStatCalls], 1ull);
+  __threadfence_system();
+  const uint64_t deadline = shard_globaltimer() + timeout_ns;
+  for (int p = 0; p < num_peers; ++p) {
+    auto* slot = reinterpret_cast<unsigned long long*>(peer_pads[p]) + rank;
+    while (atomicCAS_system(slot, 0ull, mine) != 0ull) {
+      if (shard_globaltimer() > deadline) {
+        atomicAdd(&ustats[kStatTimeout], 1ull);
+        break;
+      }
+    }
+  }
+}
+
+// Kernel B of the union path: wait for every peer first (their writes into
+// this rank's compact buffer are then complete), then copy the union device
+// rows; after a plan mismatch or a timeout, also read every union host row
+// from the host (peers may have written other slots).
+__global__ __launch_bounds__(1024) void hisparse_union_wait_copy_kernel(
+    const char* __restrict__ host_cache, char* __restrict__ compact,
+    const char* __restrict__ device_cache,
+    const int64_t* __restrict__ device_rows,
+    const int32_t* __restrict__ row_ids, const int32_t* __restrict__ miss_mask,
+    const uint8_t* __restrict__ union_mask,
+    const int32_t* __restrict__ union_slots,
+    unsigned long long* __restrict__ pads, const int32_t* __restrict__ peers,
+    const int32_t num_peers, const int32_t rank, const int32_t world,
+    const int32_t owner_block_size, const int64_t compact_rows,
+    const int64_t host_rows, const int64_t row_bytes, const int32_t num_cols,
+    unsigned long long* __restrict__ state,
+    unsigned long long* __restrict__ ustats, const uint64_t timeout_ns) {
+  const int num_warps = blockDim.x / kWarpSize;
+  const int warp_id = threadIdx.x / kWarpSize;
+  const int lane_id = threadIdx.x % kWarpSize;
+  __shared__ unsigned long long s_verdict;
+  if (threadIdx.x == 0) {
+    const unsigned long long gen = atomicAdd(&state[kShardGen], 0ull);
+    const uint64_t deadline = shard_globaltimer() + timeout_ns;
+    if (blockIdx.x == 0) {
+      const unsigned long long mine = state[kShardMine];
+      unsigned long long verdict = 0;
+      for (int p = 0; p < num_peers; ++p) {
+        unsigned long long* slot = pads + peers[p];
+        while (*reinterpret_cast<volatile unsigned long long*>(slot) == 0ull) {
+          if (shard_globaltimer() > deadline) break;
+        }
+        const unsigned long long value = atomicExch_system(slot, 0ull);
+        if (value == 0ull) {
+          verdict = 2;
+          atomicAdd(&ustats[kStatTimeout], 1ull);
+        } else if (value != mine && verdict == 0) {
+          verdict = 1;
+        }
+      }
+      if (verdict == 1) atomicAdd(&ustats[kStatMismatch], 1ull);
+      __threadfence_system();
+      state[kShardVerdict] = verdict;
+      __threadfence();
+      atomicExch(&state[kShardPub], gen + 1ull);
+      s_verdict = verdict;
+    } else {
+      bool published = true;
+      while (*reinterpret_cast<volatile unsigned long long*>(&state[kShardPub]) !=
+             gen + 1ull) {
+        if (shard_globaltimer() > deadline) {
+          published = false;
+          break;
+        }
+      }
+      __threadfence_system();
+      s_verdict = published ? atomicAdd(&state[kShardVerdict], 0ull) : 2ull;
+    }
+  }
+  __syncthreads();
+  const bool reload_host = s_verdict != 0;
+  unsigned long long device = 0, fallback = 0;
+  for (int col = blockIdx.x * num_warps + warp_id; col < num_cols;
+       col += gridDim.x * num_warps) {
+    if (union_mask[col] == 0) continue;
+    const int64_t slot = static_cast<int64_t>(union_slots[col]) - 1;
+    if (slot < 0 || slot >= compact_rows) continue;
+    char* dst = compact + slot * row_bytes;
+    if (miss_mask[col] == 0) {
+      if (device_cache != nullptr) {
+        ++device;
+        copy_row_warp(lane_id, device_cache + device_rows[col] * row_bytes,
+                      dst, row_bytes);
+      }
+    } else if (reload_host) {
+      const int32_t g = row_ids[col];
+      if (g < 0) continue;
+      ++fallback;
+      shard_load_row(lane_id, host_cache, g, host_rows, dst, row_bytes);
+    }
+  }
+  if (lane_id == 0 && (device | fallback) != 0) {
+    atomicAdd(&ustats[kUnionStatDevice], device);
+    atomicAdd(&ustats[kStatFallback], fallback);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      atomicAdd(&state[kShardWaitDone], 1ull) == gridDim.x - 1) {
+    state[kShardWaitDone] = 0ull;
+    atomicAdd(&state[kShardGen], 1ull);
+  }
+}
 #endif  // USE_ROCM
 
 // One block per (written token, index group): drop the group's hot copy of
@@ -1956,6 +2131,177 @@ void hisparse_shard_wait_copy(
       staged_rows, row_bytes, plan.num_cols,
       reinterpret_cast<unsigned long long*>(state.mutable_data_ptr<int64_t>()),
       reinterpret_cast<unsigned long long*>(stats.mutable_data_ptr<int64_t>()),
+      static_cast<uint64_t>(timeout_ns));
+#endif
+}
+
+namespace {
+
+struct UnionPlanArgs {
+  const int32_t* row_ids;
+  const int32_t* miss_mask;
+  const uint8_t* union_mask;
+  const int32_t* union_slots;
+  int32_t num_cols;
+};
+
+UnionPlanArgs check_union_plan(torch::stable::Tensor const& row_ids,
+                               torch::stable::Tensor const& miss_mask,
+                               torch::stable::Tensor const& union_mask,
+                               torch::stable::Tensor const& union_slots) {
+  using torch::headeronly::ScalarType;
+  STD_TORCH_CHECK(row_ids.is_cuda() && miss_mask.is_cuda() &&
+                      union_mask.is_cuda() && union_slots.is_cuda(),
+                  "union plan tensors must be on CUDA");
+  STD_TORCH_CHECK(row_ids.scalar_type() == ScalarType::Int &&
+                      miss_mask.scalar_type() == ScalarType::Int &&
+                      union_mask.scalar_type() == ScalarType::Byte &&
+                      union_slots.scalar_type() == ScalarType::Int,
+                  "union plan: row_ids, miss_mask, union_slots int32; "
+                  "union_mask uint8");
+  const int64_t n = row_ids.numel();
+  STD_TORCH_CHECK(row_ids.is_contiguous() && miss_mask.is_contiguous() &&
+                      union_mask.is_contiguous() &&
+                      union_slots.is_contiguous() && miss_mask.numel() == n &&
+                      union_mask.numel() >= n && union_slots.numel() >= n,
+                  "union plan tensors must be contiguous with one entry per "
+                  "column");
+  return {row_ids.const_data_ptr<int32_t>(), miss_mask.const_data_ptr<int32_t>(),
+          union_mask.const_data_ptr<uint8_t>(),
+          union_slots.const_data_ptr<int32_t>(), static_cast<int32_t>(n)};
+}
+
+}  // namespace
+
+void hisparse_union_push(torch::stable::Tensor const& host_cache,
+                         torch::stable::Tensor& compact,
+                         torch::stable::Tensor const& row_ids,
+                         torch::stable::Tensor const& miss_mask,
+                         torch::stable::Tensor const& union_mask,
+                         torch::stable::Tensor const& union_slots,
+                         torch::stable::Tensor const& peer_compact,
+                         torch::stable::Tensor const& peer_pads, int64_t rank,
+                         int64_t world, int64_t owner_block_size,
+                         int64_t compact_rows, torch::stable::Tensor& state,
+                         torch::stable::Tensor& ustats, int64_t timeout_ns) {
+#ifdef USE_ROCM
+  STD_TORCH_CHECK(false, "hisparse_union_push is CUDA only");
+#else
+  const char* host_ptr = pinned_host_device_pointer(host_cache);
+  STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
+  STD_TORCH_CHECK(host_cache.dim() == 2, "host_cache must be 2D rows");
+  const int64_t row_bytes = host_cache.size(1) * host_cache.element_size();
+  STD_TORCH_CHECK(row_bytes % 16 == 0, "KV rows must be 16-byte aligned");
+  const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
+  STD_TORCH_CHECK(compact.is_cuda() && compact.is_contiguous() &&
+                      compact.numel() * compact.element_size() >=
+                          compact_rows * row_bytes,
+                  "compact must be a contiguous CUDA buffer of compact_rows");
+  const UnionPlanArgs plan =
+      check_union_plan(row_ids, miss_mask, union_mask, union_slots);
+  const int64_t num_peers = peer_compact.numel();
+  STD_TORCH_CHECK(world >= 1 && rank >= 0 && rank < world &&
+                      num_peers == world - 1 && num_peers <= kShardMaxPeers &&
+                      peer_pads.numel() == num_peers && owner_block_size > 0,
+                  "invalid shard group");
+  check_u64(peer_compact, "peer_compact", num_peers);
+  check_u64(peer_pads, "peer_pads", num_peers);
+  check_u64(state, "state", 7);
+  check_u64(ustats, "ustats", 7);
+  if (plan.num_cols == 0) return;
+  constexpr int kBlockSize = 1024;
+  constexpr int kNumWarps = kBlockSize / kWarpSize;
+  constexpr int kTargetBlocks = 256;
+  const int blocks = std::min(
+      kTargetBlocks, std::max(1, (plan.num_cols + kNumWarps - 1) / kNumWarps));
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      compact.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  hisparse_union_push_kernel<<<blocks, kBlockSize, 0, stream>>>(
+      host_ptr, static_cast<char*>(compact.mutable_data_ptr()), plan.row_ids,
+      plan.miss_mask, plan.union_mask, plan.union_slots,
+      peer_compact.const_data_ptr<int64_t>(),
+      peer_pads.const_data_ptr<int64_t>(), static_cast<int32_t>(num_peers),
+      static_cast<int32_t>(rank), static_cast<int32_t>(world),
+      static_cast<int32_t>(owner_block_size), compact_rows, host_rows,
+      row_bytes, plan.num_cols,
+      reinterpret_cast<unsigned long long*>(state.mutable_data_ptr<int64_t>()),
+      reinterpret_cast<unsigned long long*>(ustats.mutable_data_ptr<int64_t>()),
+      static_cast<uint64_t>(timeout_ns));
+#endif
+}
+
+void hisparse_union_wait_copy(
+    torch::stable::Tensor const& host_cache, torch::stable::Tensor& compact,
+    std::optional<torch::stable::Tensor> const& device_cache,
+    std::optional<torch::stable::Tensor> const& device_rows,
+    torch::stable::Tensor const& row_ids,
+    torch::stable::Tensor const& miss_mask,
+    torch::stable::Tensor const& union_mask,
+    torch::stable::Tensor const& union_slots, torch::stable::Tensor& pads,
+    torch::stable::Tensor const& peers, int64_t rank, int64_t world,
+    int64_t owner_block_size, int64_t compact_rows,
+    torch::stable::Tensor& state, torch::stable::Tensor& ustats,
+    int64_t timeout_ns) {
+#ifdef USE_ROCM
+  STD_TORCH_CHECK(false, "hisparse_union_wait_copy is CUDA only");
+#else
+  const char* host_ptr = pinned_host_device_pointer(host_cache);
+  STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
+  STD_TORCH_CHECK(host_cache.dim() == 2, "host_cache must be 2D rows");
+  const int64_t row_bytes = host_cache.size(1) * host_cache.element_size();
+  STD_TORCH_CHECK(row_bytes % 16 == 0, "KV rows must be 16-byte aligned");
+  const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
+  STD_TORCH_CHECK(compact.is_cuda() && compact.is_contiguous() &&
+                      compact.numel() * compact.element_size() >=
+                          compact_rows * row_bytes,
+                  "compact must be a contiguous CUDA buffer of compact_rows");
+  const UnionPlanArgs plan =
+      check_union_plan(row_ids, miss_mask, union_mask, union_slots);
+  STD_TORCH_CHECK(peers.is_cuda() && peers.is_contiguous() &&
+                      peers.scalar_type() == torch::headeronly::ScalarType::Int &&
+                      peers.numel() == world - 1 && world - 1 <= kShardMaxPeers,
+                  "peers must list the world - 1 peer ranks as int32");
+  check_u64(pads, "pads", world);
+  check_u64(state, "state", 7);
+  check_u64(ustats, "ustats", 7);
+  const char* device_ptr = nullptr;
+  const int64_t* device_rows_ptr = nullptr;
+  if (device_cache.has_value() && device_rows.has_value()) {
+    STD_TORCH_CHECK(device_cache->is_cuda() &&
+                        device_rows->scalar_type() ==
+                            torch::headeronly::ScalarType::Long &&
+                        device_rows->is_cuda() && device_rows->is_contiguous() &&
+                        device_rows->numel() >= plan.num_cols,
+                    "device_rows must be int64 CUDA with one entry per column");
+    STD_TORCH_CHECK(device_cache->size(-1) * device_cache->element_size() ==
+                        row_bytes,
+                    "device rows must match the host row width");
+    device_ptr = static_cast<const char*>(device_cache->const_data_ptr());
+    device_rows_ptr = device_rows->const_data_ptr<int64_t>();
+  }
+  if (plan.num_cols == 0) return;
+  constexpr int kBlockSize = 1024;
+  constexpr int kNumWarps = kBlockSize / kWarpSize;
+  // One 1024-thread block per SM on SM90: the blocks that wait for the
+  // leader block's verdict stay resident with it.
+  constexpr int kTargetBlocks = 128;
+  const int blocks = std::min(
+      kTargetBlocks, std::max(1, (plan.num_cols + kNumWarps - 1) / kNumWarps));
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      compact.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  hisparse_union_wait_copy_kernel<<<blocks, kBlockSize, 0, stream>>>(
+      host_ptr, static_cast<char*>(compact.mutable_data_ptr()), device_ptr,
+      device_rows_ptr, plan.row_ids, plan.miss_mask, plan.union_mask,
+      plan.union_slots,
+      reinterpret_cast<unsigned long long*>(pads.mutable_data_ptr<int64_t>()),
+      peers.const_data_ptr<int32_t>(), static_cast<int32_t>(world - 1),
+      static_cast<int32_t>(rank), static_cast<int32_t>(world),
+      static_cast<int32_t>(owner_block_size), compact_rows, host_rows,
+      row_bytes, plan.num_cols,
+      reinterpret_cast<unsigned long long*>(state.mutable_data_ptr<int64_t>()),
+      reinterpret_cast<unsigned long long*>(ustats.mutable_data_ptr<int64_t>()),
       static_cast<uint64_t>(timeout_ns));
 #endif
 }

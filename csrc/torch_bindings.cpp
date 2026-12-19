@@ -1199,6 +1199,43 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                         Tensor(c!) stats,"
       "                         int timeout_ns) -> ()");
 
+  // Union-only prefill staging (experiment, AIA-4785).
+  ops.def(
+      "hisparse_union_push(Tensor host_cache,"
+      "                    Tensor! compact,"
+      "                    Tensor row_ids,"
+      "                    Tensor miss_mask,"
+      "                    Tensor union_mask,"
+      "                    Tensor union_slots,"
+      "                    Tensor peer_compact,"
+      "                    Tensor peer_pads,"
+      "                    int rank,"
+      "                    int world,"
+      "                    int owner_block_size,"
+      "                    int compact_rows,"
+      "                    Tensor(a!) state,"
+      "                    Tensor(b!) ustats,"
+      "                    int timeout_ns) -> ()");
+
+  ops.def(
+      "hisparse_union_wait_copy(Tensor host_cache,"
+      "                         Tensor! compact,"
+      "                         Tensor? device_cache,"
+      "                         Tensor? device_rows,"
+      "                         Tensor row_ids,"
+      "                         Tensor miss_mask,"
+      "                         Tensor union_mask,"
+      "                         Tensor union_slots,"
+      "                         Tensor(a!) pads,"
+      "                         Tensor peers,"
+      "                         int rank,"
+      "                         int world,"
+      "                         int owner_block_size,"
+      "                         int compact_rows,"
+      "                         Tensor(b!) state,"
+      "                         Tensor(c!) ustats,"
+      "                         int timeout_ns) -> ()");
+
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(
       "concat_and_cache_mla_rope_fused("
@@ -1314,6 +1351,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
   ops.impl("hisparse_gather_compact", TORCH_BOX(&hisparse_gather_compact));
   ops.impl("hisparse_shard_push", TORCH_BOX(&hisparse_shard_push));
   ops.impl("hisparse_shard_wait_copy", TORCH_BOX(&hisparse_shard_wait_copy));
+  ops.impl("hisparse_union_push", TORCH_BOX(&hisparse_union_push));
+  ops.impl("hisparse_union_wait_copy", TORCH_BOX(&hisparse_union_wait_copy));
   ops.impl("concat_and_cache_mla_rope_fused",
            TORCH_BOX(&concat_and_cache_mla_rope_fused));
   ops.impl("convert_fp8", TORCH_BOX(&convert_fp8));

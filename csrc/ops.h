@@ -860,6 +860,32 @@ void hisparse_shard_wait_copy(
     torch::stable::Tensor& state, torch::stable::Tensor& stats,
     int64_t timeout_ns);
 
+// Union-only prefill staging on the sharded component (experiment, AIA-4785).
+void hisparse_union_push(torch::stable::Tensor const& host_cache,
+                         torch::stable::Tensor& compact,
+                         torch::stable::Tensor const& row_ids,
+                         torch::stable::Tensor const& miss_mask,
+                         torch::stable::Tensor const& union_mask,
+                         torch::stable::Tensor const& union_slots,
+                         torch::stable::Tensor const& peer_compact,
+                         torch::stable::Tensor const& peer_pads, int64_t rank,
+                         int64_t world, int64_t owner_block_size,
+                         int64_t compact_rows, torch::stable::Tensor& state,
+                         torch::stable::Tensor& ustats, int64_t timeout_ns);
+
+void hisparse_union_wait_copy(
+    torch::stable::Tensor const& host_cache, torch::stable::Tensor& compact,
+    std::optional<torch::stable::Tensor> const& device_cache,
+    std::optional<torch::stable::Tensor> const& device_rows,
+    torch::stable::Tensor const& row_ids,
+    torch::stable::Tensor const& miss_mask,
+    torch::stable::Tensor const& union_mask,
+    torch::stable::Tensor const& union_slots, torch::stable::Tensor& pads,
+    torch::stable::Tensor const& peers, int64_t rank, int64_t world,
+    int64_t owner_block_size, int64_t compact_rows,
+    torch::stable::Tensor& state, torch::stable::Tensor& ustats,
+    int64_t timeout_ns);
+
 // NOTE: k_pe and kv_c order is flipped compared to concat_and_cache_mla
 void concat_and_cache_mla_rope_fused(
     torch::stable::Tensor& positions, torch::stable::Tensor& q_pe,

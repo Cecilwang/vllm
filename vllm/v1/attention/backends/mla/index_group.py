@@ -174,6 +174,8 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
     prefill_ready_events: list[torch.Event] = field(default_factory=list)
     # A staged prefill's block table, the converter's code and its result.
     prefill_topk: tuple[torch.Tensor, Any, Any] | None = None
+    # Union-only staging (AIA-4785): the staged top-k and this step's union.
+    prefill_union: tuple[torch.Tensor, Any] | None = None
 
     def _current_stream(self) -> Any:
         return torch.accelerator.current_stream()
@@ -278,6 +280,65 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         if staging_plan.first_request > 0:
             req_ids = req_ids - staging_plan.first_request
         return staged_cache, staging_plan.block_table, req_ids
+
+    def prefill_union_ready(
+        self, layer_index: int, kv_cache: torch.Tensor, attn_metadata: Any
+    ) -> Any | None:
+        """The sharded staging if this step's prefill copies only its top-k
+        union (AIA-4785), else None. Every TP rank decides the same: the
+        switch, the libraries and the plan's staged rows are the same."""
+        from vllm.v1.hisparse.sharded_staging import get_sharded_staging
+        from vllm.v1.hisparse.union_load import union_load_enabled
+
+        if not union_load_enabled():
+            return None
+        prefill = attn_metadata.prefill
+        plan = prefill.host_staging_plan if prefill is not None else None
+        if plan is None:
+            return None
+        sharded = get_sharded_staging(
+            self.cache(layer_index).runtime.cache_ops, kv_cache
+        )
+        if sharded is None or sharded.union is None:
+            return None
+        row_bytes = kv_cache.shape[-1] * kv_cache.element_size()
+        if plan.row_ids.shape[1] > sharded.landing_rows(row_bytes):
+            return None
+        return sharded
+
+    def prefill_staging_table(
+        self, attn_metadata: Any
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The staging plan's block table and the prefill tokens' request ids,
+        as stage_prefill_rows returns them, without staging."""
+        plan = attn_metadata.prefill.host_staging_plan
+        req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
+        if plan.first_request > 0:
+            req_ids = req_ids - plan.first_request
+        return plan.block_table, req_ids
+
+    def stage_prefill_union(
+        self,
+        layer_index: int,
+        kv_cache: torch.Tensor,
+        attn_metadata: Any,
+        staged_topk: torch.Tensor,
+        sharded: Any,
+    ) -> tuple[torch.Tensor, Any]:
+        """This layer's compact KV cache and the group's union (built once per
+        index group and step from the staged top-k)."""
+        plan = attn_metadata.prefill.host_staging_plan
+        cached = self.prefill_union
+        if layer_index == 0 or cached is None or cached[0] is not staged_topk:
+            union = sharded.union.build(staged_topk, plan.row_ids.shape[1])
+            cached = self.prefill_union = (staged_topk, union)
+        if layer_index == self.num_layers - 1:
+            self.prefill_union = None
+        union = cached[1]
+        compact = self.cache(layer_index).stage_prefill_union(
+            kv_cache, plan, union, sharded
+        )
+        return compact, union
 
     def convert_prefill_topk(
         self, layer_index: int, block_table: torch.Tensor, convert: Callable[[], _T]

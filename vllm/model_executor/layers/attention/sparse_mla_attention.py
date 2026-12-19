@@ -1188,9 +1188,17 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 is_decode=True,
             )
 
-        prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
+        # Union-only staging (AIA-4785): convert first, then copy only the
+        # rows of the step's top-k union.
+        sharded = index_group.prefill_union_ready(
             layer_index, kv_c_and_k_pe_cache, attn_metadata
         )
+        if sharded is not None:
+            block_table, req_ids = index_group.prefill_staging_table(attn_metadata)
+        else:
+            prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
+                layer_index, kv_c_and_k_pe_cache, attn_metadata
+            )
         physical_topk, valid_counts = index_group.convert_prefill_topk(
             layer_index,
             block_table,
@@ -1203,6 +1211,11 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 return_valid_counts=True,
             ),
         )
+        if sharded is not None:
+            prefill_cache, union = index_group.stage_prefill_union(
+                layer_index, kv_c_and_k_pe_cache, attn_metadata, physical_topk, sharded
+            )
+            physical_topk = union.compact_topk
         q_prefill = (
             (q[0][num_decode_tokens:], q[1][num_decode_tokens:])
             if isinstance(q, tuple)

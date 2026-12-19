@@ -37,6 +37,8 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+    from vllm.v1.hisparse.sharded_staging import ShardedStaging
+    from vllm.v1.hisparse.union_load import PrefillUnion
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -1362,6 +1364,30 @@ class HiSparseCacheHandle:
             device_cache = self.view.cache
         return self.runtime.gather_prefill_cache(
             host_cache, plan, device_cache=device_cache
+        )
+
+    def stage_prefill_union(
+        self,
+        host_cache: torch.Tensor,
+        plan: HiSparsePrefillStagingPlan,
+        union: PrefillUnion,
+        sharded: ShardedStaging,
+    ) -> torch.Tensor:
+        """Copy this layer's union rows into the compact buffer (AIA-4785)."""
+        from vllm.v1.hisparse.union_load import stage_union_rows
+
+        device_cache = None
+        if self.view is not None and self.residency is not None:
+            self.ensure_prefill_gpu_sources(plan)
+            device_cache = self.view.cache
+        return stage_union_rows(
+            sharded,
+            self.runtime.cache_ops,
+            host_cache.view(-1, host_cache.shape[-1]),
+            plan,
+            device_cache,
+            union,
+            host_cache.dtype,
         )
 
     def resolve_residency(

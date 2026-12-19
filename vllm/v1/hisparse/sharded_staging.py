@@ -142,7 +142,7 @@ def reference_sharded_stage(
 class ShardedStaging:
     """Landing buffers, pads and counters of one TP group (one per process)."""
 
-    def __init__(self, landing_rows: int, row_bytes: int) -> None:
+    def __init__(self, landing_rows: int, row_bytes: int, union_rows: int = 0) -> None:
         from vllm.distributed import get_tp_group
         from vllm.v1.attention.ops.cp_common import DirectCPWorkspace
 
@@ -165,6 +165,15 @@ class ShardedStaging:
         self.pads = self.pads[0]
         self.state = torch.zeros(8, dtype=torch.int64, device=self.device)
         self.stats = torch.zeros(8, dtype=torch.int64, device=self.device)
+        self.timeout_ns = _TIMEOUT_NS
+        # Union-only staging (AIA-4785): the landing buffer is its compact
+        # buffer; the mask exchange has its own symmetric buffers.
+        self.union = None
+        self.union_stats = torch.zeros(8, dtype=torch.int64, device=self.device)
+        if union_rows:
+            from vllm.v1.hisparse.union_load import UnionBuffers
+
+            self.union = UnionBuffers(workspace, self.world, self.rank, union_rows)
         self._stats_host = torch.zeros(8, dtype=torch.int64, pin_memory=True)
         self._calls = 0
         self._check_always = envs.VLLM_HISPARSE_SHARDED_STAGING == "check"
@@ -358,7 +367,8 @@ def get_sharded_staging(cache_ops: Any, staged: torch.Tensor) -> ShardedStaging 
     _decided = True
     from vllm.distributed import get_tp_group
     from vllm.v1.attention.ops.cp_common import direct_cp_enabled
-    from vllm.v1.hisparse.backend import SHARD_OPS
+    from vllm.v1.hisparse.backend import SHARD_OPS, UNION_OPS
+    from vllm.v1.hisparse.union_load import union_load_enabled
 
     group = get_tp_group()
     reason = None
@@ -372,5 +382,15 @@ def get_sharded_staging(cache_ops: Any, staged: torch.Tensor) -> ShardedStaging 
         logger.warning("HiSparse sharded staging is off: %s.", reason)
         return None
     row_bytes = staged.shape[-1] * staged.element_size()
-    _sharded = ShardedStaging(envs.VLLM_HISPARSE_SHARDED_STAGING_ROWS, row_bytes)
+    landing_rows = envs.VLLM_HISPARSE_SHARDED_STAGING_ROWS
+    union_rows = 0
+    if union_load_enabled():
+        if all(hasattr(cache_ops, name) for name in UNION_OPS):
+            union_rows = landing_rows
+        else:
+            logger.warning(
+                "HiSparse union loading is off: the ops library has no %s.",
+                UNION_OPS,
+            )
+    _sharded = ShardedStaging(landing_rows, row_bytes, union_rows)
     return _sharded
