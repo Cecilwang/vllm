@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import vllm.envs as envs
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
@@ -33,6 +35,15 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+
+def _no_revive() -> bool:
+    """Experiment only (AIA-4490): while the VLLM_HISPARSE_TEST_NO_REVIVE flag
+    file exists, a host prefix hit revives no GPU copies, so its pages stay
+    host-only, as if the device pool had evicted them. Only the scheduler
+    reads the flag, so all TP workers follow the same residency."""
+    path = envs.VLLM_HISPARSE_TEST_NO_REVIVE
+    return bool(path) and os.path.exists(path)
 
 
 @dataclass(slots=True)
@@ -282,7 +293,7 @@ class HiSparseCoordinator:
         Runs after the hit length is fully reconciled, so copy hits and misses
         can be scattered per page without affecting the prefix hit.
         """
-        if not self.gpu_copies:
+        if not self.gpu_copies or _no_revive():
             return
         gpu_copies: dict[int, tuple[KVCacheBlock, ...]] = {}
         for page_idx, host_block in enumerate(host_blocks):

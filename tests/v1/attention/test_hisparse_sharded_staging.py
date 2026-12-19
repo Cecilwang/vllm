@@ -138,6 +138,20 @@ def test_gather_library_routes_shard_ops(monkeypatch):
     assert not any(hasattr(ops, name) for name in backend.SHARD_OPS)
 
 
+def test_no_revive_switch_follows_its_flag_file(monkeypatch, tmp_path):
+    from vllm.v1.hisparse import coordinator
+
+    flag = tmp_path / "no_revive"
+    monkeypatch.delenv("VLLM_HISPARSE_TEST_NO_REVIVE", raising=False)
+    assert not coordinator._no_revive()
+    monkeypatch.setenv("VLLM_HISPARSE_TEST_NO_REVIVE", str(flag))
+    assert not coordinator._no_revive()
+    flag.touch()
+    assert coordinator._no_revive()
+    flag.unlink()
+    assert not coordinator._no_revive()
+
+
 def test_stat_names_match_kernel_slots():
     assert STAT_NAMES == (
         "calls",
