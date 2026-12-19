@@ -64,8 +64,7 @@ from vllm.v1.attention.ops.shardq import (
 )
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
-    build_hisparse_prefill_staging_plan,
-    hisparse_staging_block_capacity,
+    get_hisparse_prefill_staging_plan,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.worker.ubatching import dbo_current_ubatch_context
@@ -629,15 +628,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
             staging_plan = None
             if self.vllm_config.attention_config.hisparse_config is not None:
-                staging_plan = build_hisparse_prefill_staging_plan(
-                    block_table,
-                    common_attn_metadata.seq_lens[num_decodes:],
+                staging_plan = get_hisparse_prefill_staging_plan(
+                    common_attn_metadata,
+                    num_decodes,
+                    num_prefills,
                     self.kv_cache_spec.block_size,
-                    hisparse_staging_block_capacity(
-                        seq_lens_cpu[num_decodes : num_decodes + num_prefills],
-                        self.kv_cache_spec.block_size,
-                    ),
-                    first_request=num_decodes,
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
@@ -1231,13 +1226,17 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
             layer_index, kv_c_and_k_pe_cache, attn_metadata
         )
-        physical_topk, valid_counts = triton_convert_req_index_to_global_index(
-            req_ids,
+        physical_topk, valid_counts = index_group.convert_prefill_topk(
+            layer_index,
             block_table,
-            topk[num_decode_tokens:],
-            BLOCK_SIZE=block_size,
-            NUM_TOPK_TOKENS=topk.shape[1],
-            return_valid_counts=True,
+            lambda: triton_convert_req_index_to_global_index(
+                req_ids,
+                block_table,
+                topk[num_decode_tokens:],
+                BLOCK_SIZE=block_size,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                return_valid_counts=True,
+            ),
         )
         q_prefill = (
             (q[0][num_decode_tokens:], q[1][num_decode_tokens:])

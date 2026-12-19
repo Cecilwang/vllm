@@ -180,12 +180,16 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             )
             topk_indices_physical = cast(
                 torch.Tensor,
-                triton_convert_req_index_to_global_index(
-                    req_ids,
+                index_group.convert_prefill_topk(
+                    self.index_group_index,
                     block_table,
-                    topk_indices[num_decode_tokens:],
-                    BLOCK_SIZE=attn_metadata.block_size,
-                    NUM_TOPK_TOKENS=topk_indices.shape[1],
+                    lambda: triton_convert_req_index_to_global_index(
+                        req_ids,
+                        block_table,
+                        topk_indices[num_decode_tokens:],
+                        BLOCK_SIZE=attn_metadata.block_size,
+                        NUM_TOPK_TOKENS=topk_indices.shape[1],
+                    ),
                 ),
             )
             outputs.append(
